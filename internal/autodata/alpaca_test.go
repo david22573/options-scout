@@ -1,0 +1,406 @@
+package autodata
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/davidmiguel22573/options-scout/internal/config"
+	"github.com/davidmiguel22573/options-scout/internal/marketdata"
+	"github.com/davidmiguel22573/options-scout/internal/optionsdata"
+	"github.com/davidmiguel22573/options-scout/internal/risk"
+)
+
+func TestAlpacaChainPaginationSplitPairAndNoLastSizeSubstitution(t *testing.T) {
+	asOf := time.Date(2026, 7, 6, 14, 30, 0, 0, time.UTC)
+	var dataCalls atomic.Int32
+
+	dataSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := dataCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		token := r.URL.Query().Get("page_token")
+		if token == "" {
+			// Inject one transient 500 on the first attempt to prove bounded retry works.
+			if n == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(w).Encode(map[string]any{"message": "transient error"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"snapshots": map[string]any{
+					"PFE260717P00025500": map[string]any{
+						"latestQuote": map[string]any{
+							"t": "2026-07-06T14:29:50Z", "bp": 0.34, "bs": 20, "ap": 0.36, "as": 25,
+						},
+						"latestTrade": map[string]any{"t": "2026-07-06T14:29:45Z", "p": 0.35, "s": 500},
+						// Missing dailyBar/day volume intentionally: must NOT substitute latestTrade.s = 500!
+					},
+					// Long leg of qualifying $0.12 debit spread lives on Page 1.
+					"PFE260717P00025000": map[string]any{
+						"latestQuote": map[string]any{
+							"t": "2026-07-06T14:29:50Z", "bp": 0.20, "bs": 30, "ap": 0.22, "as": 30,
+						},
+						"dailyBar": map[string]any{
+							"t": "2026-07-06T04:00:00Z", "v": 150,
+						},
+					},
+				},
+				"next_page_token": "PAGE2",
+			})
+			return
+		}
+		if token == "PAGE2" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"snapshots": map[string]any{
+					// Duplicate contract across pages: must deduplicate cleanly.
+					"PFE260717P00025000": map[string]any{
+						"latestQuote": map[string]any{
+							"t": "2026-07-06T14:29:52Z", "bp": 0.20, "bs": 30, "ap": 0.22, "as": 30,
+						},
+						"dailyBar": map[string]any{
+							"t": "2026-07-06T04:00:00Z", "v": 150,
+						},
+					},
+					// Short leg of qualifying $0.12 debit spread lives on Page 2.
+					"PFE260717P00024500": map[string]any{
+						"latestQuote": map[string]any{
+							"t": "2026-07-06T14:29:52Z", "bp": 0.10, "bs": 40, "ap": 0.11, "as": 40,
+						},
+						"dailyBar": map[string]any{
+							"t": "2026-07-06T04:00:00Z", "v": 190,
+						},
+					},
+				},
+			})
+			return
+		}
+		http.Error(w, "unexpected token", http.StatusBadRequest)
+	}))
+	defer dataSrv.Close()
+
+	tradingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"option_contracts": []map[string]any{
+				{"symbol": "PFE260717P00025500", "root_symbol": "PFE", "size": "100", "open_interest": "1200", "open_interest_date": "2026-07-05", "tradable": true},
+				{"symbol": "PFE260717P00025000", "root_symbol": "PFE", "size": "100", "open_interest": "1500", "open_interest_date": "2026-07-05", "tradable": true},
+				{"symbol": "PFE260717P00024500", "root_symbol": "PFE", "size": "100", "open_interest": "1800", "open_interest_date": "2026-07-05", "tradable": true},
+			},
+		})
+	}))
+	defer tradingSrv.Close()
+
+	p := NewAlpacaProviderWithOptions(config.DataConfig{OptionsFeed: "opra"}, AlpacaOptions{
+		DataBaseURL:    dataSrv.URL,
+		TradingBaseURL: tradingSrv.URL,
+		NowFn:          func() time.Time { return asOf },
+		MaxRetries:     2,
+		RetryDelay:     time.Millisecond,
+	})
+
+	chain, err := p.ChainWithContext(context.Background(), "PFE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chain.Partial {
+		t.Fatalf("expected complete chain, got partial (%s)", chain.PartialReason)
+	}
+	if chain.PagesFetched != 2 {
+		t.Fatalf("PagesFetched = %d, want 2", chain.PagesFetched)
+	}
+	if len(chain.Contracts) != 3 {
+		t.Fatalf("len(Contracts) = %d, want 3 (deduplicated)", len(chain.Contracts))
+	}
+
+	// Sorted alphabetically: 24500, 25000, 25500.
+	c245 := chain.Contracts[0]
+	c25 := chain.Contracts[1]
+	c255 := chain.Contracts[2]
+	if !c245.VolumeKnown || c245.Volume != 190 || c245.VolumeDate != "2026-07-06" {
+		t.Fatalf("24.50P daily volume wrong: known=%v vol=%d date=%q", c245.VolumeKnown, c245.Volume, c245.VolumeDate)
+	}
+	if !c25.VolumeKnown || c25.Volume != 150 || c25.VolumeDate != "2026-07-06" {
+		t.Fatalf("25.00P daily volume wrong: known=%v vol=%d date=%q", c25.VolumeKnown, c25.Volume, c25.VolumeDate)
+	}
+	if c255.VolumeKnown || c255.Volume != 0 || c255.LastTradeSize != 500 {
+		t.Fatalf("25.50P must NOT substitute last trade size for daily volume: known=%v vol=%d lastSize=%d", c255.VolumeKnown, c255.Volume, c255.LastTradeSize)
+	}
+	if !c255.OpenInterestKnown || c255.OpenInterest != 1200 || c255.OpenInterestDate != "2026-07-05" || c255.DeliverableShares != 100 {
+		t.Fatalf("25.50P metadata enrichment wrong: %+v", c255)
+	}
+
+	// End-to-end: qualifying $0.12 pair split across Page 1 and Page 2 must assemble and pass.
+	cfg := config.SmallAccountProfile()
+	cfg.Filters.RejectUnmodeledEarnings = false
+	mp := mockProvider{
+		quotes: map[string]*marketdata.Quote{
+			"PFE": {Symbol: "PFE", Last: 25.40, Bid: 25.39, Ask: 25.41, Volume: 1000000, Timestamp: asOf},
+			"SPY": {Symbol: "SPY", Last: 600, Timestamp: asOf},
+		},
+		daily: map[string][]marketdata.Candle{
+			"PFE": {
+				{Time: asOf.AddDate(0, 0, -2), Open: 25.2, High: 25.5, Low: 25.1, Close: 25.3, Volume: 1000000},
+				{Time: asOf.AddDate(0, 0, -1), Open: 25.3, High: 25.6, Low: 25.2, Close: 25.4, Volume: 1000000},
+			},
+			"SPY": {
+				{Time: asOf.AddDate(0, 0, -2), Open: 598, High: 601, Low: 597, Close: 599, Volume: 1000000},
+				{Time: asOf.AddDate(0, 0, -1), Open: 599, High: 602, Low: 598, Close: 600, Volume: 1000000},
+			},
+		},
+		intraday: map[string][]marketdata.Candle{
+			"PFE": {{Time: asOf.Add(-40 * time.Minute), Open: 25.3, High: 25.4, Low: 25.2, Close: 25.4, Volume: 5000}},
+		},
+		chain: chain,
+	}
+	res, err := BuildAutoPacket(mp, cfg, BuildInput{
+		Symbol:       "PFE",
+		MaxRisk:      15,
+		DTEMin:       7,
+		DTEMax:       21,
+		AsOf:         asOf,
+		Direction:    "put",
+		StrictQuotes: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Packet.OptionCandidates) != 1 {
+		t.Fatalf("expected split-page $0.12 pair to pass, got %d candidates (evals=%+v)", len(res.Packet.OptionCandidates), res.Evaluations)
+	}
+	got := res.Packet.OptionCandidates[0]
+	if got.LongContractID != "PFE260717P00025000" || got.ShortContractID != "PFE260717P00024500" || got.EstimatedDebit != 0.12 {
+		t.Fatalf("unexpected split-page winner: %+v", got)
+	}
+}
+
+func TestQuoteQualityGatesRejectStaleSkewedIndicativeAndMissingFields(t *testing.T) {
+	now := time.Date(2026, 7, 6, 10, 30, 0, 0, time.FixedZone("EDT", -4*3600))
+	exp := time.Date(2026, 7, 17, 0, 0, 0, 0, time.UTC)
+	std := false
+	cfg := config.SmallAccountProfile()
+	cfg.Filters.RejectUnmodeledEarnings = false
+
+	baseLong := func() optionsdata.Contract {
+		return optionsdata.Contract{
+			Symbol: "PFE", ContractID: "PFE260717P00025000", Expiration: exp, Strike: 25.00, OptionType: "put",
+			Bid: 0.20, Ask: 0.22, Mid: 0.21, BidSize: 20, AskSize: 20,
+			QuoteTimestamp: now.Add(-10 * time.Second), QuoteFeed: "opra",
+			Volume: 150, VolumeKnown: true, OpenInterest: 1200, OpenInterestKnown: true,
+			DeliverableShares: 100, Multiplier: 100, DeliverableType: "standard", Adjusted: &std,
+		}
+	}
+	baseShort := func() optionsdata.Contract {
+		return optionsdata.Contract{
+			Symbol: "PFE", ContractID: "PFE260717P00024500", Expiration: exp, Strike: 24.50, OptionType: "put",
+			Bid: 0.10, Ask: 0.11, Mid: 0.105, BidSize: 20, AskSize: 20,
+			QuoteTimestamp: now.Add(-10 * time.Second), QuoteFeed: "opra",
+			Volume: 150, VolumeKnown: true, OpenInterest: 1200, OpenInterestKnown: true,
+			DeliverableShares: 100, Multiplier: 100, DeliverableType: "standard", Adjusted: &std,
+		}
+	}
+
+	cases := []struct {
+		name       string
+		mutate     func(l, s *optionsdata.Contract)
+		wantReason string
+	}{
+		{"stale quote", func(l, s *optionsdata.Contract) { l.QuoteTimestamp = now.Add(-10 * time.Minute) }, "STALE_OPTION_QUOTE"},
+		{"unsynchronized legs", func(l, s *optionsdata.Contract) { s.QuoteTimestamp = now.Add(-120 * time.Second) }, "UNSYNCHRONIZED_LEG_QUOTES"},
+		{"indicative quote", func(l, s *optionsdata.Contract) { l.Indicative = true }, "INDICATIVE_QUOTE"},
+		{"missing quote size", func(l, s *optionsdata.Contract) { s.AskSize = 0 }, "MISSING_QUOTE_SIZE"},
+		{"missing daily volume", func(l, s *optionsdata.Contract) { l.VolumeKnown = false; l.LastTradeSize = 999 }, "MISSING_DAILY_VOLUME"},
+		{"missing open interest", func(l, s *optionsdata.Contract) { s.OpenInterestKnown = false }, "MISSING_OPEN_INTEREST"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			l, s := baseLong(), baseShort()
+			tc.mutate(&l, &s)
+			ev := evaluatePair("PFE", l, s, 25000, 24500, false, exp, 11, 25.40, 1500, nil,
+				risk.CostSchedule{Known: true, CommissionPerLeg: 0.50, RegulatoryFeePerLeg: 0.04},
+				BuildInput{StrictQuotes: true}, cfg, now, "alpaca")
+			if ev.Passed {
+				t.Fatalf("expected pair to fail with %s, but it passed", tc.wantReason)
+			}
+			if !hasReason(ev.Reasons, tc.wantReason) {
+				t.Fatalf("expected reason %s, got %v", tc.wantReason, ev.Reasons)
+			}
+		})
+	}
+}
+
+func TestAlpacaMarketClockUsesTradingBaseURL(t *testing.T) {
+	var tradingHit atomic.Int32
+	dataSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "should not hit data base URL for /v2/clock", http.StatusNotFound)
+	}))
+	defer dataSrv.Close()
+
+	tradingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v2/clock" {
+			http.Error(w, "unexpected path", http.StatusNotFound)
+			return
+		}
+		tradingHit.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"timestamp":  "2026-07-06T14:30:00Z",
+			"is_open":    true,
+			"next_open":  "2026-07-07T13:30:00Z",
+			"next_close": "2026-07-06T20:00:00Z",
+		})
+	}))
+	defer tradingSrv.Close()
+
+	p := NewAlpacaProviderWithOptions(config.DataConfig{}, AlpacaOptions{
+		DataBaseURL:    dataSrv.URL,
+		TradingBaseURL: tradingSrv.URL,
+		MaxRetries:     1,
+		RetryDelay:     time.Millisecond,
+	})
+	ci, err := p.MarketClock()
+	if err != nil {
+		t.Fatalf("MarketClock failed: %v", err)
+	}
+	if tradingHit.Load() != 1 || !ci.IsOpen {
+		t.Fatalf("expected trading base URL /v2/clock hit=1 open=true, got hit=%d open=%v", tradingHit.Load(), ci.IsOpen)
+	}
+}
+
+func TestAlpacaRepeatedPageTokenFlagsPartial(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"snapshots": map[string]any{
+				"PFE260717P00025500": map[string]any{
+					"latestQuote": map[string]any{"t": "2026-07-06T14:29:50Z", "bp": 0.34, "bs": 10, "ap": 0.36, "as": 10},
+				},
+			},
+			"next_page_token": "LOOP_TOKEN",
+		})
+	}))
+	defer srv.Close()
+
+	p := NewAlpacaProviderWithOptions(config.DataConfig{OptionsFeed: "opra"}, AlpacaOptions{
+		DataBaseURL:    srv.URL,
+		TradingBaseURL: "",
+		MaxPages:       5,
+		MaxRetries:     1,
+		RetryDelay:     time.Millisecond,
+	})
+	chain, err := p.ChainWithContext(context.Background(), "PFE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !chain.Partial || chain.PartialReason != "REPEATED_PAGE_TOKEN" {
+		t.Fatalf("expected REPEATED_PAGE_TOKEN partial chain, got partial=%v reason=%q", chain.Partial, chain.PartialReason)
+	}
+}
+
+func TestEnumerationDoesNotHideValidAlternativeOrCheaperThirdTrade(t *testing.T) {
+	now := time.Date(2026, 7, 6, 10, 30, 0, 0, time.FixedZone("EDT", -4*3600))
+	exp := time.Date(2026, 7, 17, 0, 0, 0, 0, time.UTC)
+	std := false
+	qts := now.Add(-10 * time.Second)
+
+	cfg := config.SmallAccountProfile()
+	cfg.Filters.RejectUnmodeledEarnings = false
+
+	provider := mockProvider{
+		quotes: map[string]*marketdata.Quote{
+			"PFE": {Symbol: "PFE", Last: 25.40, Bid: 25.39, Ask: 25.41, Volume: 1000000, Timestamp: now},
+			"SPY": {Symbol: "SPY", Last: 600, Timestamp: now},
+		},
+		daily: map[string][]marketdata.Candle{
+			"PFE": {
+				{Time: now.AddDate(0, 0, -2), Open: 25.2, High: 25.5, Low: 25.1, Close: 25.3, Volume: 1000000},
+				{Time: now.AddDate(0, 0, -1), Open: 25.3, High: 25.6, Low: 25.2, Close: 25.4, Volume: 1000000},
+			},
+			"SPY": {
+				{Time: now.AddDate(0, 0, -2), Open: 598, High: 601, Low: 597, Close: 599, Volume: 1000000},
+				{Time: now.AddDate(0, 0, -1), Open: 599, High: 602, Low: 598, Close: 600, Volume: 1000000},
+			},
+		},
+		intraday: map[string][]marketdata.Candle{
+			"PFE": {{Time: now.Add(-40 * time.Minute), Open: 25.3, High: 25.4, Low: 25.2, Close: 25.4, Volume: 5000}},
+		},
+		chain: &optionsdata.Chain{
+			Symbol:         "PFE",
+			UnderlyingLast: 25.40,
+			Contracts: []optionsdata.Contract{
+				// Adjusted 25.50P should NOT hide valid standard 25.50P or cheaper $0.50-wide 25.00P/24.50P
+				{Symbol: "PFE", ContractID: "PFE1260717P00025500", Expiration: exp, Strike: 25.50, OptionType: "put", Bid: 0.34, Ask: 0.36, Mid: 0.35, BidSize: 10, AskSize: 10, QuoteTimestamp: qts, QuoteFeed: "opra", Volume: 100, VolumeKnown: true, OpenInterest: 1000, OpenInterestKnown: true, DeliverableShares: 100, Multiplier: 100, DeliverableType: "adjusted"},
+				// Expensive $0.16 debit ($16 > $15)
+				{Symbol: "PFE", ContractID: "PFE260717P00025500", Expiration: exp, Strike: 25.50, OptionType: "put", Bid: 0.34, Ask: 0.36, Mid: 0.35, BidSize: 20, AskSize: 20, QuoteTimestamp: qts, QuoteFeed: "opra", Volume: 150, VolumeKnown: true, OpenInterest: 1200, OpenInterestKnown: true, DeliverableShares: 100, Multiplier: 100, DeliverableType: "standard", Adjusted: &std},
+				// Valid $0.50-wide long leg (paired with 24.50P -> $0.12 debit = $12 gross, $14.16 all-in <= $15)
+				{Symbol: "PFE", ContractID: "PFE260717P00025000", Expiration: exp, Strike: 25.00, OptionType: "put", Bid: 0.20, Ask: 0.22, Mid: 0.21, BidSize: 20, AskSize: 20, QuoteTimestamp: qts, QuoteFeed: "opra", Volume: 160, VolumeKnown: true, OpenInterest: 1300, OpenInterestKnown: true, DeliverableShares: 100, Multiplier: 100, DeliverableType: "standard", Adjusted: &std},
+				{Symbol: "PFE", ContractID: "PFE260717P00024500", Expiration: exp, Strike: 24.50, OptionType: "put", Bid: 0.10, Ask: 0.11, Mid: 0.105, BidSize: 20, AskSize: 20, QuoteTimestamp: qts, QuoteFeed: "opra", Volume: 170, VolumeKnown: true, OpenInterest: 1400, OpenInterestKnown: true, DeliverableShares: 100, Multiplier: 100, DeliverableType: "standard", Adjusted: &std},
+			},
+		},
+	}
+
+	res, err := BuildAutoPacket(provider, cfg, BuildInput{
+		Symbol:       "PFE",
+		MaxRisk:      15,
+		DTEMin:       7,
+		DTEMax:       21,
+		AsOf:         now,
+		Direction:    "put",
+		StrictQuotes: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Packet.OptionCandidates) != 1 {
+		t.Fatalf("expected exactly 1 passing $0.50-wide candidate, got %d (evals=%d)", len(res.Packet.OptionCandidates), len(res.Evaluations))
+	}
+	got := res.Packet.OptionCandidates[0]
+	if got.LongContractID != "PFE260717P00025000" || got.ShortContractID != "PFE260717P00024500" {
+		t.Fatalf("unexpected winning pair: %s / %s", got.LongContractID, got.ShortContractID)
+	}
+	if res.Packet.TradeWindow != "DTE_7_21" || res.Packet.DTEMin != 7 || res.Packet.DTEMax != 21 {
+		t.Fatalf("trade window/bounds wrong: %q [%d,%d]", res.Packet.TradeWindow, res.Packet.DTEMin, res.Packet.DTEMax)
+	}
+
+	// Add 2 more valid passing put spreads on the same side (including a cheaper 3rd trade) to verify no 2-per-side truncation.
+	provider.chain.Contracts = append(provider.chain.Contracts,
+		optionsdata.Contract{Symbol: "PFE", ContractID: "PFE260717P00024000", Expiration: exp, Strike: 24.00, OptionType: "put", Bid: 0.05, Ask: 0.055, Mid: 0.0525, BidSize: 20, AskSize: 20, QuoteTimestamp: qts, QuoteFeed: "opra", Volume: 180, VolumeKnown: true, OpenInterest: 1500, OpenInterestKnown: true, DeliverableShares: 100, Multiplier: 100, DeliverableType: "standard", Adjusted: &std},
+		optionsdata.Contract{Symbol: "PFE", ContractID: "PFE260717P00023500", Expiration: exp, Strike: 23.50, OptionType: "put", Bid: 0.02, Ask: 0.022, Mid: 0.021, BidSize: 20, AskSize: 20, QuoteTimestamp: qts, QuoteFeed: "opra", Volume: 190, VolumeKnown: true, OpenInterest: 1600, OpenInterestKnown: true, DeliverableShares: 100, Multiplier: 100, DeliverableType: "standard", Adjusted: &std},
+	)
+	resAll, err := BuildAutoPacket(provider, cfg, BuildInput{
+		Symbol:       "PFE",
+		MaxRisk:      15,
+		DTEMin:       7,
+		DTEMax:       21,
+		AsOf:         now,
+		Direction:    "put",
+		TopN:         0,
+		StrictQuotes: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resAll.Packet.OptionCandidates) < 3 {
+		t.Fatalf("expected >= 3 passing put spreads without 2-per-side truncation, got %d", len(resAll.Packet.OptionCandidates))
+	}
+	resTop2, err := BuildAutoPacket(provider, cfg, BuildInput{
+		Symbol:       "PFE",
+		MaxRisk:      15,
+		DTEMin:       7,
+		DTEMax:       21,
+		AsOf:         now,
+		Direction:    "put",
+		TopN:         2,
+		StrictQuotes: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resTop2.Packet.OptionCandidates) != 2 {
+		t.Fatalf("expected TopN=2 applied last to yield 2 candidates, got %d", len(resTop2.Packet.OptionCandidates))
+	}
+}

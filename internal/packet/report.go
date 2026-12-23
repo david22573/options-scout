@@ -52,9 +52,30 @@ func RenderRecommendation(r RecommendationResult) string {
 		sb.WriteString(fmt.Sprintf("- Entry trigger: `%s`\n", r.EntryTrigger))
 		sb.WriteString(fmt.Sprintf("- Invalidation: `%s`\n", r.Invalidation))
 		sb.WriteString(fmt.Sprintf("- Spread: `%s`\n", r.Spread))
+		if r.LongContractID != "" || r.ShortContractID != "" {
+			sb.WriteString(fmt.Sprintf("- Contract IDs: Long `%s` | Short `%s`\n", r.LongContractID, r.ShortContractID))
+		}
 		sb.WriteString(fmt.Sprintf("- Expiration: `%s`\n", r.Expiration))
+		if r.DTEMax > 0 {
+			sb.WriteString(fmt.Sprintf("- DTE bounds: `%d-%d`\n", r.DTEMin, r.DTEMax))
+		}
 		sb.WriteString(fmt.Sprintf("- Debit/Credit: `%s`\n", r.DebitOrCredit))
+		if r.ConservativeDebit > 0 {
+			sb.WriteString(fmt.Sprintf("- Conservative debit: `$%.2f` | Midpoint (info only): `$%.3f` | Exit credit: `$%.2f`\n",
+				r.ConservativeDebit, r.MidpointDebit, r.ExitCredit))
+		}
+		if r.CombinedSpreadFrictionUSD > 0 {
+			sb.WriteString(fmt.Sprintf("- Combined spread friction: `$%.2f` (%.2f%%)\n",
+				r.CombinedSpreadFrictionUSD, r.CombinedSpreadFrictionPct*100))
+		}
 		sb.WriteString(fmt.Sprintf("- Max risk: `$%.2f`\n", r.MaxRisk))
+		if r.AllInMaxRisk > 0 || (r.FeeBreakdown != nil && r.FeeBreakdown.Known) {
+			totalCosts := 0.0
+			if r.FeeBreakdown != nil {
+				totalCosts = r.FeeBreakdown.TotalCostsUSD
+			}
+			sb.WriteString(fmt.Sprintf("- All-in max risk: `$%.2f` | Total costs: `$%.2f`\n", r.AllInMaxRisk, totalCosts))
+		}
 		sb.WriteString(fmt.Sprintf("- Max profit: `$%.2f`\n", r.MaxProfit))
 		sb.WriteString(fmt.Sprintf("- Breakeven: `%.2f`\n", r.Breakeven))
 		sb.WriteString(fmt.Sprintf("- Take profit plan: %s\n", r.TakeProfitPlan))

@@ -1,0 +1,10 @@
+{
+  "as_of_date": "2026-07-06",
+  "capital_usd": 50,
+  "cash_usd": 50,
+  "explicit_paper": true,
+  "max_stale_hours": 24,
+  "mode": "paper_starting_state",
+  "notes": "Explicit $50 paper starting state for offline replay tests.",
+  "updated_at": "2026-07-06T10:30:00-04:00"
+}

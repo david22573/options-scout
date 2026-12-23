@@ -32,7 +32,7 @@ func SizePosition(sm SpreadMath, maxRiskUSD float64, cfg *config.AccountConfig) 
 	if contracts < 1 {
 		return SizeResult{
 			0, 0, false,
-			fmt.Sprintf("max risk $%.0f < single contract risk $%.0f", maxRiskUSD, sm.MaxRisk),
+			fmt.Sprintf("max risk $%.2f < single contract risk $%.2f", maxRiskUSD, sm.MaxRisk),
 		}
 	}
 

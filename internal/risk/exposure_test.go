@@ -1,0 +1,133 @@
+package risk
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/davidmiguel22573/options-scout/internal/config"
+)
+
+func TestExposureMissingAndStaleStateBlockTrading(t *testing.T) {
+	now := time.Date(2026, 7, 6, 10, 30, 0, 0, time.UTC)
+
+	missing := ComputeExposure(nil, nil, now)
+	if missing.StateValid || missing.ReasonCode != "ACCOUNT_STATE_MISSING" {
+		t.Fatalf("missing state: got valid=%v reason=%q", missing.StateValid, missing.ReasonCode)
+	}
+
+	stale := ComputeExposure(&AccountState{
+		Mode:          "paper_starting_state",
+		AsOfDate:      "2026-07-01",
+		UpdatedAt:     now.Add(-72 * time.Hour),
+		CapitalUSD:    50,
+		ExplicitPaper: true,
+		MaxStaleHours: 24,
+	}, nil, now)
+	if stale.StateValid || stale.ReasonCode != "ACCOUNT_STATE_STALE" {
+		t.Fatalf("stale state: got valid=%v reason=%q", stale.StateValid, stale.ReasonCode)
+	}
+}
+
+func TestExposureCumulativeDailyOpenDuplicateRolloverAndFees(t *testing.T) {
+	ny, _ := time.LoadLocation("America/New_York")
+	day1 := time.Date(2026, 7, 6, 11, 0, 0, 0, ny)
+	day2 := time.Date(2026, 7, 7, 11, 0, 0, 0, ny)
+	acct := config.SmallAccountProfile().Account
+
+	events := []ExposureEvent{
+		// Open a $12.00 + $2.16 fee = $14.16 trade on day 1.
+		{EventID: "ev1", Timestamp: day1, Type: EventFill, PositionID: "pos1", Symbol: "PFE", Direction: "PUT", RiskCents: 1200, FeesCents: 216},
+		// Duplicate event ID must be ignored!
+		{EventID: "ev1", Timestamp: day1, Type: EventFill, PositionID: "pos1", Symbol: "PFE", Direction: "PUT", RiskCents: 1200, FeesCents: 216},
+	}
+
+	stateDay1 := &AccountState{
+		Mode:          "paper_starting_state",
+		AsOfDate:      "2026-07-06",
+		UpdatedAt:     day1,
+		CapitalUSD:    50,
+		ExplicitPaper: true,
+	}
+	snap1 := ComputeExposure(stateDay1, events, day1)
+	if snap1.DuplicateEvents != 1 {
+		t.Fatalf("DuplicateEvents = %d, want 1", snap1.DuplicateEvents)
+	}
+	if snap1.CurrentDayRiskCents != 1416 || snap1.CurrentOpenRiskCents != 1416 || snap1.CurrentOpenPositions != 1 {
+		t.Fatalf("unexpected day1 snapshot: %+v", snap1)
+	}
+
+	// Fees push a $13.00 gross + $2.16 fees = $15.16 trade over $15.00 budget even with fresh day.
+	freshSnap := ComputeExposure(stateDay1, nil, day1)
+	check := BuildDailyLimitCheck(freshSnap, acct)
+	if err := check.CheckCents(1516, "PUT"); err == nil || !strings.Contains(err.Error(), "PER_TRADE_LIMIT_EXCEEDED") {
+		t.Fatalf("expected PER_TRADE_LIMIT_EXCEEDED for $15.16, got %v", err)
+	}
+
+	// Adding another trade on day 1 hits open/day/position limit.
+	check1 := BuildDailyLimitCheck(snap1, acct)
+	if err := check1.CheckCents(100, "CALL"); err == nil {
+		t.Fatal("expected limit breach when already at $14.16 / $15.00 and 1 open position")
+	}
+
+	// Trading-day rollover resets daily usage but preserves still-open risk!
+	stateDay2 := &AccountState{
+		Mode:          "paper_starting_state",
+		AsOfDate:      "2026-07-07",
+		UpdatedAt:     day2,
+		CapitalUSD:    50,
+		ExplicitPaper: true,
+	}
+	snap2 := ComputeExposure(stateDay2, events, day2)
+	if snap2.CurrentDayRiskCents != 0 {
+		t.Fatalf("day2 daily risk should reset to 0, got %d", snap2.CurrentDayRiskCents)
+	}
+	if snap2.CurrentOpenRiskCents != 1416 || snap2.CurrentOpenPositions != 1 {
+		t.Fatalf("day2 open risk must remain 1416 with 1 open pos, got open=%d pos=%d", snap2.CurrentOpenRiskCents, snap2.CurrentOpenPositions)
+	}
+
+	// Closing pos1 frees open risk and position count.
+	events = append(events, ExposureEvent{EventID: "ev2", Timestamp: day2, Type: EventClose, PositionID: "pos1", Symbol: "PFE", Direction: "PUT"})
+	snap3 := ComputeExposure(stateDay2, events, day2)
+	if snap3.CurrentOpenRiskCents != 0 || snap3.CurrentOpenPositions != 0 {
+		t.Fatalf("after close expected 0 open risk/positions, got open=%d pos=%d", snap3.CurrentOpenRiskCents, snap3.CurrentOpenPositions)
+	}
+}
+
+func TestExposurePendingTransitionCrossDayCancelAndFutureCausalGuards(t *testing.T) {
+	ny, _ := time.LoadLocation("America/New_York")
+	day1 := time.Date(2026, 7, 6, 11, 0, 0, 0, ny)
+	day2 := time.Date(2026, 7, 7, 11, 0, 0, 0, ny)
+
+	stateDay1 := &AccountState{Mode: "paper_starting_state", AsOfDate: "2026-07-06", UpdatedAt: day1, CapitalUSD: 50, ExplicitPaper: true}
+	stateDay2 := &AccountState{Mode: "paper_starting_state", AsOfDate: "2026-07-07", UpdatedAt: day2, CapitalUSD: 50, ExplicitPaper: true}
+
+	// Future-dated account state must be rejected.
+	futureState := ComputeExposure(stateDay2, nil, day1)
+	if futureState.StateValid || futureState.ReasonCode != "ACCOUNT_STATE_FUTURE" {
+		t.Fatalf("future state must fail: valid=%v reason=%q", futureState.StateValid, futureState.ReasonCode)
+	}
+
+	// Pending open -> fill on same day must NOT double count daily risk.
+	sameDayFill := []ExposureEvent{
+		{EventID: "p1", Timestamp: day1, Type: EventPendingOpen, PositionID: "pos1", Symbol: "PFE", Direction: "PUT", RiskCents: 1200, FeesCents: 216},
+		{EventID: "f1", Timestamp: day1.Add(time.Minute), Type: EventFill, PositionID: "pos1", Symbol: "PFE", Direction: "PUT", RiskCents: 1200, FeesCents: 216},
+		// Future event after day1+5m must be ignored during causal replay as of day1+2m.
+		{EventID: "fut", Timestamp: day1.Add(10 * time.Minute), Type: EventFill, PositionID: "pos2", Symbol: "PFE", Direction: "CALL", RiskCents: 500, FeesCents: 216},
+	}
+	snap1 := ComputeExposure(stateDay1, sameDayFill, day1.Add(2*time.Minute))
+	if snap1.CurrentDayRiskCents != 1416 || snap1.CurrentOpenRiskCents != 1416 || snap1.CurrentOpenPositions != 1 || snap1.PendingPositions != 0 {
+		t.Fatalf("pending->fill double-counted or future leaked: %+v", snap1)
+	}
+
+	// Cancelling a day-1 pending order on day 2 must NOT subtract from day-2 daily risk.
+	crossDayCancel := []ExposureEvent{
+		{EventID: "p1", Timestamp: day1, Type: EventPendingOpen, PositionID: "pos1", Symbol: "PFE", Direction: "PUT", RiskCents: 1000, FeesCents: 216},
+		{EventID: "f2", Timestamp: day2, Type: EventFill, PositionID: "pos2", Symbol: "PFE", Direction: "CALL", RiskCents: 800, FeesCents: 216},
+		{EventID: "c1", Timestamp: day2.Add(time.Minute), Type: EventPendingCancel, PositionID: "pos1", Symbol: "PFE", Direction: "PUT"},
+	}
+	snap2 := ComputeExposure(stateDay2, crossDayCancel, day2.Add(2*time.Minute))
+	if snap2.CurrentDayRiskCents != 1016 || snap2.CurrentOpenRiskCents != 1016 || snap2.CurrentOpenPositions != 1 {
+		t.Fatalf("cross-day pending cancel corrupted day2 risk: %+v", snap2)
+	}
+}

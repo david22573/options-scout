@@ -1,0 +1,48 @@
+# Opt-in small-account simulation profile
+# DISCLAIMER: Proposed simulation settings — NOT proven trading rules.
+# Existing configs/config.yaml remains untouched and backward compatible.
+
+profile: "small-account"
+
+account:
+  capital_usd: 50.00
+  preferred_risk_per_trade: 10.00
+  max_risk_per_trade: 15.00
+  max_risk_per_day: 15.00
+  max_open_option_risk: 15.00
+  max_open_positions: 1
+  max_same_direction: 1
+
+scoring:
+  min_score_trade: 70
+  min_score_watch: 60
+
+filters:
+  max_bid_ask_spread_pct: 0.10    # 10% per leg max bid-ask width
+  min_open_interest: 100
+  min_volume: 10
+  min_dte_debit: 7
+  max_dte_debit: 21
+  min_dte_credit: 14
+  max_dte_credit: 45
+  allowed_strategies:
+    - "CALL_DEBIT_SPREAD"
+    - "PUT_DEBIT_SPREAD"
+  allowed_widths:
+    - 0.50
+    - 1.00
+    - 2.00
+  require_standard_deliverable: true
+  disallow_unknown_costs: true
+  reject_unmodeled_earnings: true
+  require_quote_sizes: true
+  max_option_quote_age_sec: 300
+  max_leg_quote_skew_sec: 60
+
+fees:
+  known: true
+  commission_per_leg: 0.50        # $0.50/leg -> $1.00 entry + $1.00 exit
+  regulatory_fee_per_leg: 0.04    # $0.04/leg -> $0.08 entry + $0.08 exit
+  entry_slippage_per_leg: 0.00    # conservative entry already uses long ask - short bid
+  exit_slippage_per_leg: 0.00     # conservative exit already uses long bid - short ask
+  slippage_assumption: "Conservative entry uses long ask minus short bid; exit uses long bid minus short ask; extra stress slippage tested separately in research evaluation."

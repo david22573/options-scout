@@ -1,0 +1,17 @@
+{
+  "earnings_known": true,
+  "earnings_soon": false,
+  "news": [
+    {
+      "cannot_override_hard_gates": true,
+      "headline": "Informational headline only — cannot override risk/data gates.",
+      "sentiment": "neutral",
+      "source": "synthetic_wire",
+      "timestamp": "2026-07-06T08:30:00-04:00"
+    }
+  ],
+  "next_earnings_date": "2026-08-04",
+  "source": "synthetic_earnings_calendar",
+  "symbol": "PFE",
+  "updated_at": "2026-07-06T10:30:00-04:00"
+}

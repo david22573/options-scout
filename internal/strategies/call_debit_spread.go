@@ -76,29 +76,31 @@ func CallDebitSpread(
 
 	if sm.MaxRisk > cfg.Account.MaxRiskPerTrade {
 		return waitRec(chain.Symbol,
-			fmt.Sprintf("max risk $%.0f exceeds configured limit $%.0f", sm.MaxRisk, cfg.Account.MaxRiskPerTrade), score)
+			fmt.Sprintf("max risk $%.2f exceeds configured limit $%.2f", sm.MaxRisk, cfg.Account.MaxRiskPerTrade), score)
 	}
 
 	grade := scoring.Classify(score.Total)
 	return Recommendation{
-		Symbol:        chain.Symbol,
-		Decision:      DecisionCallDebitSpread,
-		Setup:         "Call debit spread — bullish momentum",
-		Underlying:    underlying,
-		Expiration:    longLeg.Expiration,
-		LongStrike:    longLeg.Strike,
-		ShortStrike:   shortLeg.Strike,
-		Debit:         debit,
-		MaxRisk:       sm.MaxRisk,
-		MaxProfit:     sm.MaxProfit,
-		Breakeven:     sm.Breakeven,
-		EntryTrigger:  fmt.Sprintf("break above %.2f with volume", longLeg.Strike),
-		Invalidation:  fmt.Sprintf("close below %.2f", underlying*0.99),
-		TakeProfitPct: [2]float64{0.30, 0.70},
-		StopLossPct:   [2]float64{0.25, 0.40},
-		Confidence:    grade,
-		ScoreTotal:    score.Total,
-		ScoreDetail:   scoring.Explain(score),
+		Symbol:          chain.Symbol,
+		Decision:        DecisionCallDebitSpread,
+		Setup:           "Call debit spread — bullish momentum",
+		Underlying:      underlying,
+		Expiration:      longLeg.Expiration,
+		LongContractID:  longLeg.EffectiveID(),
+		ShortContractID: shortLeg.EffectiveID(),
+		LongStrike:      longLeg.Strike,
+		ShortStrike:     shortLeg.Strike,
+		Debit:           debit,
+		MaxRisk:         sm.MaxRisk,
+		MaxProfit:       sm.MaxProfit,
+		Breakeven:       sm.Breakeven,
+		EntryTrigger:    fmt.Sprintf("break above %s with volume", risk.FormatStrike(longLeg.Strike)),
+		Invalidation:    fmt.Sprintf("close below %.2f", underlying*0.99),
+		TakeProfitPct:   [2]float64{0.30, 0.70},
+		StopLossPct:     [2]float64{0.25, 0.40},
+		Confidence:      grade,
+		ScoreTotal:      score.Total,
+		ScoreDetail:     scoring.Explain(score),
 	}
 }
 

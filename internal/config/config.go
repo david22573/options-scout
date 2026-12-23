@@ -11,19 +11,34 @@ import (
 
 // Config is the root configuration struct.
 type Config struct {
+	Profile string        `yaml:"profile,omitempty" json:"profile,omitempty"`
 	Account AccountConfig `yaml:"account"`
 	Scoring ScoringConfig `yaml:"scoring"`
 	Filters FilterConfig  `yaml:"filters"`
 	Exit    ExitConfig    `yaml:"exit"`
+	Fees    FeeConfig     `yaml:"fees,omitempty"`
 	Data    DataConfig    `yaml:"data"`
 }
 
 // AccountConfig holds per-trade and per-day risk limits.
 type AccountConfig struct {
-	MaxRiskPerTrade   float64 `yaml:"max_risk_per_trade"`
-	MaxRiskPerDay     float64 `yaml:"max_risk_per_day"`
-	MaxOpenOptionRisk float64 `yaml:"max_open_option_risk"`
-	MaxSameDirection  int     `yaml:"max_same_direction"`
+	CapitalUSD            float64 `yaml:"capital_usd,omitempty"`
+	PreferredRiskPerTrade float64 `yaml:"preferred_risk_per_trade,omitempty"`
+	MaxRiskPerTrade       float64 `yaml:"max_risk_per_trade"`
+	MaxRiskPerDay         float64 `yaml:"max_risk_per_day"`
+	MaxOpenOptionRisk     float64 `yaml:"max_open_option_risk"`
+	MaxOpenPositions      int     `yaml:"max_open_positions,omitempty"`
+	MaxSameDirection      int     `yaml:"max_same_direction"`
+}
+
+// FeeConfig holds explicit fee and slippage assumptions for vertical spreads.
+type FeeConfig struct {
+	Known               bool    `yaml:"known" json:"known"`
+	CommissionPerLeg    float64 `yaml:"commission_per_leg" json:"commission_per_leg"`
+	RegulatoryFeePerLeg float64 `yaml:"regulatory_fee_per_leg" json:"regulatory_fee_per_leg"`
+	EntrySlippagePerLeg float64 `yaml:"entry_slippage_per_leg" json:"entry_slippage_per_leg"`
+	ExitSlippagePerLeg  float64 `yaml:"exit_slippage_per_leg" json:"exit_slippage_per_leg"`
+	SlippageAssumption  string  `yaml:"slippage_assumption,omitempty" json:"slippage_assumption,omitempty"`
 }
 
 // ScoringConfig holds decision thresholds.
@@ -34,13 +49,21 @@ type ScoringConfig struct {
 
 // FilterConfig holds option quality filters.
 type FilterConfig struct {
-	MaxBidAskSpreadPct float64 `yaml:"max_bid_ask_spread_pct"`
-	MinOpenInterest    int     `yaml:"min_open_interest"`
-	MinVolume          int     `yaml:"min_volume"`
-	MaxDTEDebit        int     `yaml:"max_dte_debit"`
-	MinDTEDebit        int     `yaml:"min_dte_debit"`
-	MaxDTECredit       int     `yaml:"max_dte_credit"`
-	MinDTECredit       int     `yaml:"min_dte_credit"`
+	MaxBidAskSpreadPct         float64   `yaml:"max_bid_ask_spread_pct"`
+	MinOpenInterest            int       `yaml:"min_open_interest"`
+	MinVolume                  int       `yaml:"min_volume"`
+	MaxDTEDebit                int       `yaml:"max_dte_debit"`
+	MinDTEDebit                int       `yaml:"min_dte_debit"`
+	MaxDTECredit               int       `yaml:"max_dte_credit"`
+	MinDTECredit               int       `yaml:"min_dte_credit"`
+	AllowedStrategies          []string  `yaml:"allowed_strategies,omitempty"`
+	AllowedWidths              []float64 `yaml:"allowed_widths,omitempty"`
+	RequireStandardDeliverable bool      `yaml:"require_standard_deliverable,omitempty"`
+	DisallowUnknownCosts       bool      `yaml:"disallow_unknown_costs,omitempty"`
+	RejectUnmodeledEarnings    bool      `yaml:"reject_unmodeled_earnings,omitempty"`
+	RequireQuoteSizes          bool      `yaml:"require_quote_sizes,omitempty"`
+	MaxOptionQuoteAgeSec       int       `yaml:"max_option_quote_age_sec,omitempty"`
+	MaxLegQuoteSkewSec         int       `yaml:"max_leg_quote_skew_sec,omitempty"`
 }
 
 // ExitConfig holds profit-taking and stop-loss parameters.
@@ -194,6 +217,18 @@ func validate(cfg *Config) error {
 	}
 	if cfg.Account.MaxRiskPerDay < cfg.Account.MaxRiskPerTrade {
 		return fmt.Errorf("config: max_risk_per_day must be >= max_risk_per_trade")
+	}
+	if cfg.Account.MaxOpenOptionRisk > 0 && cfg.Account.MaxOpenOptionRisk < cfg.Account.MaxRiskPerTrade {
+		return fmt.Errorf("config: max_open_option_risk must be >= max_risk_per_trade")
+	}
+	if cfg.Filters.MinDTEDebit < 0 || (cfg.Filters.MaxDTEDebit > 0 && cfg.Filters.MaxDTEDebit < cfg.Filters.MinDTEDebit) {
+		return fmt.Errorf("config: invalid debit DTE bounds [%d, %d]", cfg.Filters.MinDTEDebit, cfg.Filters.MaxDTEDebit)
+	}
+	if cfg.Fees.Known {
+		if cfg.Fees.CommissionPerLeg < 0 || cfg.Fees.RegulatoryFeePerLeg < 0 ||
+			cfg.Fees.EntrySlippagePerLeg < 0 || cfg.Fees.ExitSlippagePerLeg < 0 {
+			return fmt.Errorf("config: fee and slippage values must be >= 0")
+		}
 	}
 	return nil
 }

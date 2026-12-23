@@ -33,25 +33,27 @@ type Confidence = scoring.Grade
 
 // Recommendation is the full output of a strategy evaluation.
 type Recommendation struct {
-	Symbol        string
-	Decision      Decision
-	Setup         string // human label e.g. "Opening range breakdown + VWAP retest"
-	Underlying    float64
-	Expiration    time.Time
-	LongStrike    float64
-	ShortStrike   float64
-	Debit         float64 // net debit (positive) or credit (negative)
-	MaxRisk       float64 // dollars per contract
-	MaxProfit     float64 // dollars per contract
-	Breakeven     float64
-	EntryTrigger  string
-	Invalidation  string
-	TakeProfitPct [2]float64 // e.g. [0.30, 0.70]
-	StopLossPct   [2]float64
-	Confidence    Confidence
-	ScoreTotal    int
-	ScoreDetail   string
-	WaitReason    string // only populated when Decision == WAIT
+	Symbol          string
+	Decision        Decision
+	Setup           string // human label e.g. "Opening range breakdown + VWAP retest"
+	Underlying      float64
+	Expiration      time.Time
+	LongContractID  string
+	ShortContractID string
+	LongStrike      float64
+	ShortStrike     float64
+	Debit           float64 // net debit (positive) or credit (negative)
+	MaxRisk         float64 // dollars per contract
+	MaxProfit       float64 // dollars per contract
+	Breakeven       float64
+	EntryTrigger    string
+	Invalidation    string
+	TakeProfitPct   [2]float64 // e.g. [0.30, 0.70]
+	StopLossPct     [2]float64
+	Confidence      Confidence
+	ScoreTotal      int
+	ScoreDetail     string
+	WaitReason      string // only populated when Decision == WAIT
 }
 
 // NightlyCandidate is the nightly scan output for a single symbol.

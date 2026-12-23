@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/davidmiguel22573/options-scout/internal/marketdata"
+	"github.com/davidmiguel22573/options-scout/internal/optionsdata"
 )
 
 type MarketSession string
@@ -54,17 +55,20 @@ type Readiness struct {
 	Reasons               []string    `json:"reasons,omitempty"`
 }
 
-func resolveMarketClock(provider Provider, quote *time.Time) MarketClock {
+func resolveMarketClock(provider Provider, quote *time.Time, injectedNow ...time.Time) MarketClock {
 	var (
 		info    *ClockInfo
 		now     = time.Now()
 		usedAPI bool
 	)
+	if len(injectedNow) > 0 && !injectedNow[0].IsZero() {
+		now = injectedNow[0]
+	}
 	if provider != nil {
 		if clock, err := provider.MarketClock(); err == nil && clock != nil {
 			info = clock
 			usedAPI = true
-			if !clock.Timestamp.IsZero() {
+			if !clock.Timestamp.IsZero() && (len(injectedNow) == 0 || injectedNow[0].IsZero()) {
 				now = clock.Timestamp
 			}
 		}
@@ -105,13 +109,10 @@ func resolveMarketClock(provider Provider, quote *time.Time) MarketClock {
 }
 
 func fallbackNextTimes(now time.Time, session MarketSession) (time.Time, time.Time) {
-	ny, err := time.LoadLocation("America/New_York")
-	if err != nil {
-		return time.Time{}, time.Time{}
-	}
+	ny := optionsdata.ExchangeLocation()
 	t := now.In(ny)
 	openToday := time.Date(t.Year(), t.Month(), t.Day(), 9, 30, 0, 0, ny)
-	closeToday := time.Date(t.Year(), t.Month(), t.Day(), 16, 0, 0, 0, ny)
+	closeToday := optionsdata.SessionCloseTime(t)
 
 	switch session {
 	case SessionRegular:
@@ -139,10 +140,7 @@ func nextWeekdayOpen(start time.Time, loc *time.Location) time.Time {
 }
 
 func classifySession(now time.Time, info *ClockInfo) MarketSession {
-	ny, err := time.LoadLocation("America/New_York")
-	if err != nil {
-		return SessionUnknown
-	}
+	ny := optionsdata.ExchangeLocation()
 	t := now.In(ny)
 	if info != nil && info.IsOpen {
 		return SessionRegular
@@ -150,13 +148,18 @@ func classifySession(now time.Time, info *ClockInfo) MarketSession {
 	if t.Weekday() == time.Saturday || t.Weekday() == time.Sunday {
 		return SessionClosed
 	}
+	if optionsdata.IsMarketHoliday(t) {
+		return SessionClosed
+	}
 	minutes := t.Hour()*60 + t.Minute()
+	closeTime := optionsdata.SessionCloseTime(t)
+	closeMinutes := closeTime.Hour()*60 + closeTime.Minute()
 	switch {
 	case minutes >= 4*60 && minutes < 9*60+30:
 		return SessionPremarket
-	case minutes >= 9*60+30 && minutes < 16*60:
+	case minutes >= 9*60+30 && minutes < closeMinutes:
 		return SessionRegular
-	case minutes >= 16*60 && minutes < 20*60:
+	case minutes >= closeMinutes && minutes < 20*60:
 		return SessionAfterHours
 	default:
 		return SessionClosed
@@ -174,11 +177,11 @@ func freshnessFromTimestamp(ts, now time.Time) DataFreshnessStatus {
 }
 
 func regularSessionCandles(candles []marketdata.Candle, now time.Time) []marketdata.Candle {
-	ny, err := time.LoadLocation("America/New_York")
-	if err != nil {
-		return nil
-	}
-	day := now.In(ny).Format("2006-01-02")
+	ny := optionsdata.ExchangeLocation()
+	t := now.In(ny)
+	day := t.Format("2006-01-02")
+	closeTime := optionsdata.SessionCloseTime(t)
+	closeMinutes := closeTime.Hour()*60 + closeTime.Minute()
 	out := make([]marketdata.Candle, 0, len(candles))
 	for _, candle := range candles {
 		ct := candle.Time.In(ny)
@@ -186,7 +189,7 @@ func regularSessionCandles(candles []marketdata.Candle, now time.Time) []marketd
 			continue
 		}
 		minutes := ct.Hour()*60 + ct.Minute()
-		if minutes < 9*60+30 || minutes >= 16*60 {
+		if minutes < 9*60+30 || minutes >= closeMinutes {
 			continue
 		}
 		out = append(out, candle)

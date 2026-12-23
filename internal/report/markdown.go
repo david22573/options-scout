@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/davidmiguel22573/options-scout/internal/risk"
 	"github.com/davidmiguel22573/options-scout/internal/scanner"
 	"github.com/davidmiguel22573/options-scout/internal/scoring"
 	"github.com/davidmiguel22573/options-scout/internal/strategies"
@@ -48,11 +49,12 @@ func RenderNightly(r *scanner.NightlyReport, date time.Time) string {
 func RenderMorning(recs []strategies.Recommendation, notes []string, date time.Time) string {
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("# Options Scout — Morning Report\n**Date:** %s\n\n", date.Format("2006-01-02")))
+	sb.WriteString("> [LEGACY HEURISTIC] Unvalidated V1 scoring — excluded from validated rankings.\n\n")
 
 	for i, rec := range recs {
 		sb.WriteString(fmt.Sprintf("---\n### %s — `%s`\n\n", rec.Symbol, rec.Decision))
 		if rec.Decision == strategies.DecisionWait {
-			sb.WriteString(fmt.Sprintf("**Decision:** WAIT\n\n"))
+			sb.WriteString("**Decision:** WAIT\n\n")
 			sb.WriteString(fmt.Sprintf("**Reason:** %s\n\n", rec.WaitReason))
 		} else {
 			sb.WriteString(fmt.Sprintf("**Decision:** %s\n\n", rec.Decision))
@@ -61,7 +63,10 @@ func RenderMorning(recs []strategies.Recommendation, notes []string, date time.T
 			if !rec.Expiration.IsZero() {
 				sb.WriteString(fmt.Sprintf("**Expiration:** %s\n\n", rec.Expiration.Format("2006-01-02")))
 			}
-			sb.WriteString(fmt.Sprintf("**Buy:** %.0f | **Sell:** %.0f\n\n", rec.LongStrike, rec.ShortStrike))
+			sb.WriteString(fmt.Sprintf("**Buy:** %s | **Sell:** %s\n\n", risk.FormatStrike(rec.LongStrike), risk.FormatStrike(rec.ShortStrike)))
+			if rec.LongContractID != "" || rec.ShortContractID != "" {
+				sb.WriteString(fmt.Sprintf("**Contract IDs:** Long `%s` | Short `%s`\n\n", rec.LongContractID, rec.ShortContractID))
+			}
 			if rec.Debit >= 0 {
 				sb.WriteString(fmt.Sprintf("**Estimated debit:** %.2f\n\n", rec.Debit))
 			} else {

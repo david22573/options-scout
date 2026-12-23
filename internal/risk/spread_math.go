@@ -1,7 +1,11 @@
 // Package risk — spread math for defined-risk options positions.
 package risk
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/shopspring/decimal"
+)
 
 // SpreadMath holds calculated risk/reward metrics for a vertical spread.
 type SpreadMath struct {
@@ -14,103 +18,155 @@ type SpreadMath struct {
 	CreditSpread bool    // true if this is a credit spread
 }
 
-// CalcDebitSpread calculates risk/reward for a debit spread.
-//
-//	longStrike: the strike you BUY (near-the-money)
-//	shortStrike: the strike you SELL (further OTM)
-//	debit: net premium paid per share (use mid prices)
-//	isCall: true for call debit spread, false for put debit spread
+// CalcDebitSpread calculates exact risk/reward for a standard 100-share debit spread.
 func CalcDebitSpread(longStrike, shortStrike, debit float64, isCall bool) (SpreadMath, error) {
-	if debit <= 0 {
-		return SpreadMath{}, fmt.Errorf("spread math: debit must be > 0")
+	if err := ValidateFinitePositive(longStrike, "long_strike"); err != nil {
+		return SpreadMath{}, fmt.Errorf("spread math: %w", err)
+	}
+	if err := ValidateFinitePositive(shortStrike, "short_strike"); err != nil {
+		return SpreadMath{}, fmt.Errorf("spread math: %w", err)
+	}
+	if err := ValidateFinitePositive(debit, "debit"); err != nil {
+		return SpreadMath{}, fmt.Errorf("spread math: %w", err)
 	}
 
-	width := shortStrike - longStrike
-	if isCall && width <= 0 {
+	dLong := decimal.NewFromFloat(longStrike)
+	dShort := decimal.NewFromFloat(shortStrike)
+	dDebit := decimal.NewFromFloat(debit)
+
+	dWidth := dShort.Sub(dLong)
+	if isCall && !dWidth.IsPositive() {
 		return SpreadMath{}, fmt.Errorf("spread math: call spread requires short > long strike")
 	}
 	if !isCall {
-		width = longStrike - shortStrike
-		if width <= 0 {
+		dWidth = dLong.Sub(dShort)
+		if !dWidth.IsPositive() {
 			return SpreadMath{}, fmt.Errorf("spread math: put spread requires long > short strike")
 		}
 	}
 
-	maxRisk := debit * 100 // 1 contract = 100 shares
-	maxProfit := (width - debit) * 100
-	if maxProfit <= 0 {
-		return SpreadMath{}, fmt.Errorf("spread math: debit %.2f >= spread width %.2f — no profit possible", debit, width)
+	dMaxRisk := dDebit.Mul(hundred)
+	dMaxProfit := dWidth.Sub(dDebit).Mul(hundred)
+	if !dMaxProfit.IsPositive() {
+		return SpreadMath{}, fmt.Errorf("spread math: debit %.2f >= spread width %.2f — no profit possible", debit, dWidth.InexactFloat64())
 	}
 
-	breakeven := 0.0
+	var dBreakeven decimal.Decimal
 	if isCall {
-		breakeven = longStrike + debit
+		dBreakeven = dLong.Add(dDebit)
 	} else {
-		breakeven = longStrike - debit
+		dBreakeven = dLong.Sub(dDebit)
 	}
 
-	rr := 0.0
-	if maxRisk > 0 {
-		rr = maxProfit / maxRisk
-	}
-
+	rr := dMaxProfit.Div(dMaxRisk).InexactFloat64()
 	return SpreadMath{
-		SpreadWidth:  width,
-		Debit:        debit,
-		MaxRisk:      maxRisk,
-		MaxProfit:    maxProfit,
-		Breakeven:    breakeven,
+		SpreadWidth:  dWidth.Round(4).InexactFloat64(),
+		Debit:        dDebit.Round(4).InexactFloat64(),
+		MaxRisk:      dMaxRisk.Round(2).InexactFloat64(),
+		MaxProfit:    dMaxProfit.Round(2).InexactFloat64(),
+		Breakeven:    dBreakeven.Round(4).InexactFloat64(),
 		RiskReward:   rr,
 		CreditSpread: false,
 	}, nil
 }
 
-// CalcCreditSpread calculates risk/reward for a credit spread.
-//
-//	shortStrike: the strike you SELL (closer to money)
-//	longStrike: the strike you BUY (further from money — protection)
-//	credit: net premium received per share
-//	isCall: true for bear call credit spread, false for bull put credit spread
-func CalcCreditSpread(shortStrike, longStrike, credit float64, isCall bool) (SpreadMath, error) {
-	if credit <= 0 {
-		return SpreadMath{}, fmt.Errorf("spread math: credit must be > 0")
+// ExpiryPayoff computes the exact expiration intrinsic value and gross P&L (before fees)
+// for a standard 100-share vertical debit spread at the given underlying price at expiration.
+func ExpiryPayoff(longStrike, shortStrike, debit, underlyingAtExpiry float64, isCall bool) (grossPnL float64, intrinsic float64, err error) {
+	sm, err := CalcDebitSpread(longStrike, shortStrike, debit, isCall)
+	if err != nil {
+		return 0, 0, err
+	}
+	if err := ValidateFiniteNonNegative(underlyingAtExpiry, "underlying_at_expiry"); err != nil {
+		return 0, 0, fmt.Errorf("expiry payoff: %w", err)
 	}
 
-	width := longStrike - shortStrike
-	if isCall && width <= 0 {
+	dLong := decimal.NewFromFloat(longStrike)
+	dShort := decimal.NewFromFloat(shortStrike)
+	dSpot := decimal.NewFromFloat(underlyingAtExpiry)
+	dDebit := decimal.NewFromFloat(debit)
+	dWidth := decimal.NewFromFloat(sm.SpreadWidth)
+
+	var dIntrinsic decimal.Decimal
+	if isCall {
+		longVal := dSpot.Sub(dLong)
+		if longVal.IsNegative() {
+			longVal = decimal.Zero
+		}
+		shortVal := dSpot.Sub(dShort)
+		if shortVal.IsNegative() {
+			shortVal = decimal.Zero
+		}
+		dIntrinsic = longVal.Sub(shortVal)
+	} else {
+		longVal := dLong.Sub(dSpot)
+		if longVal.IsNegative() {
+			longVal = decimal.Zero
+		}
+		shortVal := dShort.Sub(dSpot)
+		if shortVal.IsNegative() {
+			shortVal = decimal.Zero
+		}
+		dIntrinsic = longVal.Sub(shortVal)
+	}
+
+	if dIntrinsic.IsNegative() {
+		dIntrinsic = decimal.Zero
+	}
+	if dIntrinsic.GreaterThan(dWidth) {
+		dIntrinsic = dWidth
+	}
+	dGrossPnL := dIntrinsic.Sub(dDebit).Mul(hundred)
+	return dGrossPnL.Round(2).InexactFloat64(), dIntrinsic.Round(4).InexactFloat64(), nil
+}
+
+// CalcCreditSpread calculates exact risk/reward for a standard 100-share credit spread.
+func CalcCreditSpread(shortStrike, longStrike, credit float64, isCall bool) (SpreadMath, error) {
+	if err := ValidateFinitePositive(shortStrike, "short_strike"); err != nil {
+		return SpreadMath{}, fmt.Errorf("spread math: %w", err)
+	}
+	if err := ValidateFinitePositive(longStrike, "long_strike"); err != nil {
+		return SpreadMath{}, fmt.Errorf("spread math: %w", err)
+	}
+	if err := ValidateFinitePositive(credit, "credit"); err != nil {
+		return SpreadMath{}, fmt.Errorf("spread math: %w", err)
+	}
+
+	dShort := decimal.NewFromFloat(shortStrike)
+	dLong := decimal.NewFromFloat(longStrike)
+	dCredit := decimal.NewFromFloat(credit)
+
+	dWidth := dLong.Sub(dShort)
+	if isCall && !dWidth.IsPositive() {
 		return SpreadMath{}, fmt.Errorf("spread math: call credit requires long > short strike")
 	}
 	if !isCall {
-		width = shortStrike - longStrike
-		if width <= 0 {
+		dWidth = dShort.Sub(dLong)
+		if !dWidth.IsPositive() {
 			return SpreadMath{}, fmt.Errorf("spread math: put credit requires short > long strike")
 		}
 	}
 
-	maxProfit := credit * 100
-	maxRisk := (width - credit) * 100
-	if maxRisk <= 0 {
-		return SpreadMath{}, fmt.Errorf("spread math: credit %.2f >= spread width %.2f — undefined risk", credit, width)
+	dMaxProfit := dCredit.Mul(hundred)
+	dMaxRisk := dWidth.Sub(dCredit).Mul(hundred)
+	if !dMaxRisk.IsPositive() {
+		return SpreadMath{}, fmt.Errorf("spread math: credit %.2f >= spread width %.2f — undefined risk", credit, dWidth.InexactFloat64())
 	}
 
-	breakeven := 0.0
+	var dBreakeven decimal.Decimal
 	if isCall {
-		breakeven = shortStrike + credit
+		dBreakeven = dShort.Add(dCredit)
 	} else {
-		breakeven = shortStrike - credit
+		dBreakeven = dShort.Sub(dCredit)
 	}
 
-	rr := 0.0
-	if maxRisk > 0 {
-		rr = maxProfit / maxRisk
-	}
-
+	rr := dMaxProfit.Div(dMaxRisk).InexactFloat64()
 	return SpreadMath{
-		SpreadWidth:  width,
-		Debit:        credit,
-		MaxRisk:      maxRisk,
-		MaxProfit:    maxProfit,
-		Breakeven:    breakeven,
+		SpreadWidth:  dWidth.Round(4).InexactFloat64(),
+		Debit:        dCredit.Round(4).InexactFloat64(),
+		MaxRisk:      dMaxRisk.Round(2).InexactFloat64(),
+		MaxProfit:    dMaxProfit.Round(2).InexactFloat64(),
+		Breakeven:    dBreakeven.Round(4).InexactFloat64(),
 		RiskReward:   rr,
 		CreditSpread: true,
 	}, nil

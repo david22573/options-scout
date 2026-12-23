@@ -71,29 +71,31 @@ func BearCallCreditSpread(
 	}
 	if sm.MaxRisk > cfg.Account.MaxRiskPerTrade {
 		return waitRec(chain.Symbol,
-			fmt.Sprintf("max risk $%.0f exceeds limit $%.0f", sm.MaxRisk, cfg.Account.MaxRiskPerTrade), score)
+			fmt.Sprintf("max risk $%.2f exceeds limit $%.2f", sm.MaxRisk, cfg.Account.MaxRiskPerTrade), score)
 	}
 
 	grade := scoring.Classify(score.Total)
 	return Recommendation{
-		Symbol:        chain.Symbol,
-		Decision:      DecisionBearCallCredit,
-		Setup:         "Bear call credit spread — fade above resistance",
-		Underlying:    underlying,
-		Expiration:    shortLeg.Expiration,
-		LongStrike:    longLeg.Strike,
-		ShortStrike:   shortLeg.Strike,
-		Debit:         -credit, // negative = received
-		MaxRisk:       sm.MaxRisk,
-		MaxProfit:     sm.MaxProfit,
-		Breakeven:     sm.Breakeven,
-		EntryTrigger:  fmt.Sprintf("price fails at/below %.2f after hype pump", resistanceLevel),
-		Invalidation:  fmt.Sprintf("close above short strike %.2f", shortLeg.Strike),
-		TakeProfitPct: [2]float64{0.30, 0.50},
-		StopLossPct:   [2]float64{0.25, 0.40},
-		Confidence:    grade,
-		ScoreTotal:    score.Total,
-		ScoreDetail:   scoring.Explain(score),
+		Symbol:          chain.Symbol,
+		Decision:        DecisionBearCallCredit,
+		Setup:           "Bear call credit spread — fade above resistance",
+		Underlying:      underlying,
+		Expiration:      shortLeg.Expiration,
+		LongContractID:  longLeg.EffectiveID(),
+		ShortContractID: shortLeg.EffectiveID(),
+		LongStrike:      longLeg.Strike,
+		ShortStrike:     shortLeg.Strike,
+		Debit:           -credit, // negative = received
+		MaxRisk:         sm.MaxRisk,
+		MaxProfit:       sm.MaxProfit,
+		Breakeven:       sm.Breakeven,
+		EntryTrigger:    fmt.Sprintf("price fails at/below %.2f after hype pump", resistanceLevel),
+		Invalidation:    fmt.Sprintf("close above short strike %s", risk.FormatStrike(shortLeg.Strike)),
+		TakeProfitPct:   [2]float64{0.30, 0.50},
+		StopLossPct:     [2]float64{0.25, 0.40},
+		Confidence:      grade,
+		ScoreTotal:      score.Total,
+		ScoreDetail:     scoring.Explain(score),
 	}
 }
 
@@ -157,28 +159,30 @@ func BullPutCreditSpread(
 	}
 	if sm.MaxRisk > cfg.Account.MaxRiskPerTrade {
 		return waitRec(chain.Symbol,
-			fmt.Sprintf("max risk $%.0f exceeds limit $%.0f", sm.MaxRisk, cfg.Account.MaxRiskPerTrade), score)
+			fmt.Sprintf("max risk $%.2f exceeds limit $%.2f", sm.MaxRisk, cfg.Account.MaxRiskPerTrade), score)
 	}
 
 	grade := scoring.Classify(score.Total)
 	return Recommendation{
-		Symbol:        chain.Symbol,
-		Decision:      DecisionBullPutCredit,
-		Setup:         "Bull put credit spread — support hold",
-		Underlying:    underlying,
-		Expiration:    shortLeg.Expiration,
-		LongStrike:    longLeg.Strike,
-		ShortStrike:   shortLeg.Strike,
-		Debit:         -credit,
-		MaxRisk:       sm.MaxRisk,
-		MaxProfit:     sm.MaxProfit,
-		Breakeven:     sm.Breakeven,
-		EntryTrigger:  fmt.Sprintf("price holds above support %.2f", supportLevel),
-		Invalidation:  fmt.Sprintf("close below short strike %.2f", shortLeg.Strike),
-		TakeProfitPct: [2]float64{0.30, 0.50},
-		StopLossPct:   [2]float64{0.25, 0.40},
-		Confidence:    grade,
-		ScoreTotal:    score.Total,
-		ScoreDetail:   scoring.Explain(score),
+		Symbol:          chain.Symbol,
+		Decision:        DecisionBullPutCredit,
+		Setup:           "Bull put credit spread — support hold",
+		Underlying:      underlying,
+		Expiration:      shortLeg.Expiration,
+		LongContractID:  longLeg.EffectiveID(),
+		ShortContractID: shortLeg.EffectiveID(),
+		LongStrike:      longLeg.Strike,
+		ShortStrike:     shortLeg.Strike,
+		Debit:           -credit,
+		MaxRisk:         sm.MaxRisk,
+		MaxProfit:       sm.MaxProfit,
+		Breakeven:       sm.Breakeven,
+		EntryTrigger:    fmt.Sprintf("price holds above support %.2f", supportLevel),
+		Invalidation:    fmt.Sprintf("close below short strike %s", risk.FormatStrike(shortLeg.Strike)),
+		TakeProfitPct:   [2]float64{0.30, 0.50},
+		StopLossPct:     [2]float64{0.25, 0.40},
+		Confidence:      grade,
+		ScoreTotal:      score.Total,
+		ScoreDetail:     scoring.Explain(score),
 	}
 }

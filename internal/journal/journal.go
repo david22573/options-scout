@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/davidmiguel22573/options-scout/internal/risk"
 	"github.com/davidmiguel22573/options-scout/internal/scoring"
 	"github.com/davidmiguel22573/options-scout/internal/strategies"
 )
@@ -33,27 +34,29 @@ const (
 
 // Entry is a single journal record.
 type Entry struct {
-	ID             string              `json:"id"`
-	Timestamp      time.Time           `json:"timestamp"`
-	Symbol         string              `json:"symbol"`
-	SnapshotRef    string              `json:"snapshot_ref"`
-	SnapshotSHA256 string              `json:"snapshot_sha256,omitempty"`
-	PacketSHA256   string              `json:"packet_sha256,omitempty"`
-	Decision       strategies.Decision `json:"decision"`
-	Setup          string              `json:"setup"`
-	Mode           string              `json:"mode"`
-	EntryTrigger   string              `json:"entry_trigger"`
-	Invalidation   string              `json:"invalidation"`
-	Spread         string              `json:"spread"` // "428P/424P 2026-06-26"
-	Debit          float64             `json:"debit"`
-	MaxRisk        float64             `json:"max_risk"`
-	MaxProfit      float64             `json:"max_profit"`
-	Breakeven      float64             `json:"breakeven"`
-	Outcome        Outcome             `json:"outcome"`
-	Notes          string              `json:"notes"`
-	ScoreTotal     int                 `json:"score_total"`
-	ScoreBand      string              `json:"score_band,omitempty"`
-	ReasonCodes    []string            `json:"reason_codes,omitempty"`
+	ID              string              `json:"id"`
+	Timestamp       time.Time           `json:"timestamp"`
+	Symbol          string              `json:"symbol"`
+	SnapshotRef     string              `json:"snapshot_ref"`
+	SnapshotSHA256  string              `json:"snapshot_sha256,omitempty"`
+	PacketSHA256    string              `json:"packet_sha256,omitempty"`
+	Decision        strategies.Decision `json:"decision"`
+	Setup           string              `json:"setup"`
+	Mode            string              `json:"mode"`
+	EntryTrigger    string              `json:"entry_trigger"`
+	Invalidation    string              `json:"invalidation"`
+	Spread          string              `json:"spread"` // "25.50P/25P 2026-07-17"
+	LongContractID  string              `json:"long_contract_id,omitempty"`
+	ShortContractID string              `json:"short_contract_id,omitempty"`
+	Debit           float64             `json:"debit"`
+	MaxRisk         float64             `json:"max_risk"`
+	MaxProfit       float64             `json:"max_profit"`
+	Breakeven       float64             `json:"breakeven"`
+	Outcome         Outcome             `json:"outcome"`
+	Notes           string              `json:"notes"`
+	ScoreTotal      int                 `json:"score_total"`
+	ScoreBand       string              `json:"score_band,omitempty"`
+	ReasonCodes     []string            `json:"reason_codes,omitempty"`
 }
 
 // Append writes a single Entry as a JSON line to the journal file.
@@ -106,37 +109,38 @@ func FromRecommendation(rec strategies.Recommendation, snapshotRef string) Entry
 	setup := rec.Setup
 	reasonCodes := []string(nil)
 	if rec.Decision != strategies.DecisionWait {
-		spread = fmt.Sprintf("%.0fC/%.0fC %s",
-			rec.LongStrike, rec.ShortStrike, rec.Expiration.Format("2006-01-02"))
+		optType := "C"
 		if rec.Decision == strategies.DecisionPutDebitSpread ||
 			rec.Decision == strategies.DecisionBullPutCredit {
-			spread = fmt.Sprintf("%.0fP/%.0fP %s",
-				rec.LongStrike, rec.ShortStrike, rec.Expiration.Format("2006-01-02"))
+			optType = "P"
 		}
+		spread = risk.FormatSpreadLabel(rec.LongStrike, rec.ShortStrike, optType, rec.Expiration)
 	} else {
 		setup = waitSetup(rec.ScoreTotal)
 		reasonCodes = waitReasonCodes(rec.WaitReason)
 	}
 	return Entry{
-		ID:             fmt.Sprintf("%s_%s_%s", rec.Symbol, rec.Decision, now.Format("20060102_150405")),
-		Timestamp:      now,
-		Symbol:         rec.Symbol,
-		SnapshotRef:    snapshotRef,
-		SnapshotSHA256: snapshotSHA256(snapshotRef),
-		Decision:       rec.Decision,
-		Setup:          setup,
-		Mode:           "paper",
-		EntryTrigger:   rec.EntryTrigger,
-		Invalidation:   rec.Invalidation,
-		Spread:         spread,
-		Debit:          rec.Debit,
-		MaxRisk:        rec.MaxRisk,
-		MaxProfit:      rec.MaxProfit,
-		Breakeven:      rec.Breakeven,
-		Outcome:        OutcomePending,
-		ScoreTotal:     rec.ScoreTotal,
-		ScoreBand:      scoreBand(rec.ScoreTotal),
-		ReasonCodes:    reasonCodes,
+		ID:              fmt.Sprintf("%s_%s_%s", rec.Symbol, rec.Decision, now.Format("20060102_150405")),
+		Timestamp:       now,
+		Symbol:          rec.Symbol,
+		SnapshotRef:     snapshotRef,
+		SnapshotSHA256:  snapshotSHA256(snapshotRef),
+		Decision:        rec.Decision,
+		Setup:           setup,
+		Mode:            "paper",
+		EntryTrigger:    rec.EntryTrigger,
+		Invalidation:    rec.Invalidation,
+		Spread:          spread,
+		LongContractID:  rec.LongContractID,
+		ShortContractID: rec.ShortContractID,
+		Debit:           rec.Debit,
+		MaxRisk:         rec.MaxRisk,
+		MaxProfit:       rec.MaxProfit,
+		Breakeven:       rec.Breakeven,
+		Outcome:         OutcomePending,
+		ScoreTotal:      rec.ScoreTotal,
+		ScoreBand:       scoreBand(rec.ScoreTotal),
+		ReasonCodes:     reasonCodes,
 	}
 }
 

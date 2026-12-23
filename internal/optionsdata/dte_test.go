@@ -1,0 +1,82 @@
+package optionsdata
+
+import (
+	"testing"
+	"time"
+)
+
+func TestCalendarDTEDSTAndBounds(t *testing.T) {
+	ny := ExchangeLocation()
+	// Spring forward DST weekend (2026-03-08): 23-hour day must still be 1 calendar day.
+	asOfSpring := time.Date(2026, 3, 7, 15, 0, 0, 0, ny)
+	expSpring := time.Date(2026, 3, 8, 0, 0, 0, 0, time.UTC)
+	if got := CalendarDTE(asOfSpring, expSpring); got != 1 {
+		t.Fatalf("spring DST DTE = %d, want 1", got)
+	}
+
+	// Fall back DST weekend (2026-11-01): 25-hour day must still be 1 calendar day.
+	asOfFall := time.Date(2026, 10, 31, 15, 0, 0, 0, ny)
+	expFall := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	if got := CalendarDTE(asOfFall, expFall); got != 1 {
+		t.Fatalf("fall DST DTE = %d, want 1", got)
+	}
+
+	// Cover 7, 8, 13, 14, 21 days exactly.
+	base := time.Date(2026, 7, 6, 10, 30, 0, 0, ny)
+	for _, days := range []int{7, 8, 13, 14, 21} {
+		exp := time.Date(2026, 7, 6+days, 0, 0, 0, 0, time.UTC)
+		if got := CalendarDTE(base, exp); got != days {
+			t.Fatalf("CalendarDTE(+%d) = %d", days, got)
+		}
+		tw := FormatTradeWindow(7, days)
+		lo, hi, ok := ParseTradeWindowBounds(tw)
+		if !ok || lo != 7 || hi != days {
+			t.Fatalf("roundtrip trade window %q -> (%d,%d,%v), want (7,%d,true)", tw, lo, hi, ok, days)
+		}
+	}
+}
+
+func TestEarlyCloseExpiration(t *testing.T) {
+	ny := ExchangeLocation()
+	// Day after Thanksgiving 2026: Friday Nov 27, 2026 (early close 13:00 ET).
+	exp := time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)
+	beforeClose := time.Date(2026, 11, 27, 12, 45, 0, 0, ny)
+	afterEarlyClose := time.Date(2026, 11, 27, 13, 5, 0, 0, ny)
+
+	if IsContractExpired(beforeClose, exp, nil) {
+		t.Fatal("contract should NOT be expired at 12:45 ET on early close day")
+	}
+	if !IsContractExpired(afterEarlyClose, exp, nil) {
+		t.Fatal("contract SHOULD be expired at 13:05 ET on early close day")
+	}
+
+	// Dec 24, 2026 is a Thursday early close.
+	if _, ok := EarlyCloseTime(time.Date(2026, 12, 24, 10, 0, 0, 0, ny)); !ok {
+		t.Fatal("expected Dec 24, 2026 to be recognized as early close")
+	}
+}
+
+func TestIsStandard100ShareContract(t *testing.T) {
+	adj := true
+	std := false
+	cases := []struct {
+		name            string
+		c               Contract
+		requireExplicit bool
+		wantOK          bool
+		wantReason      string
+	}{
+		{"explicit standard", Contract{ContractID: "PFE260717P00025500", DeliverableShares: 100, Multiplier: 100, DeliverableType: "standard", Adjusted: &std}, true, true, ""},
+		{"adjusted flag", Contract{ContractID: "PFE260717P00025500", DeliverableShares: 100, Adjusted: &adj}, true, false, "ADJUSTED_CONTRACT"},
+		{"adjusted occ root", Contract{ContractID: "PFE1260717P00025500", DeliverableShares: 100}, true, false, "ADJUSTED_CONTRACT"},
+		{"non-standard shares", Contract{ContractID: "XYZ260717C00050000", DeliverableShares: 50}, true, false, "NON_STANDARD_DELIVERABLE"},
+		{"unknown deliverable strict", Contract{ContractID: "PFE260717P00025500"}, true, false, "UNKNOWN_DELIVERABLE"},
+		{"unknown deliverable relaxed", Contract{ContractID: "PFE260717P00025500"}, false, true, ""},
+	}
+	for _, tc := range cases {
+		ok, reason := IsStandard100ShareContract(tc.c, tc.requireExplicit)
+		if ok != tc.wantOK || reason != tc.wantReason {
+			t.Fatalf("%s: got (%v, %q), want (%v, %q)", tc.name, ok, reason, tc.wantOK, tc.wantReason)
+		}
+	}
+}

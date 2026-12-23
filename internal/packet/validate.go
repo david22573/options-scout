@@ -2,7 +2,10 @@ package packet
 
 import (
 	"fmt"
+	"math"
 	"strings"
+
+	"github.com/davidmiguel22573/options-scout/internal/optionsdata"
 )
 
 func Validate(p Packet) ValidationResult {
@@ -17,8 +20,16 @@ func Validate(p Packet) ValidationResult {
 		errs = append(errs, fmt.Sprintf("timestamp: %v", err))
 	}
 	requirePositive(&missing, p.AccountMaxRisk, "account_max_risk")
-	requireEnum(&missing, &errs, string(p.TradeWindow), "trade_window",
-		string(TradeWindowSameDay), string(TradeWindowDTE13), string(TradeWindowDTE17), string(TradeWindowDTE1445))
+	if strings.TrimSpace(string(p.TradeWindow)) == "" {
+		missing = append(missing, "trade_window")
+	} else if lo, hi, ok := optionsdata.ParseTradeWindowBounds(string(p.TradeWindow)); !ok {
+		errs = append(errs, fmt.Sprintf("trade_window: invalid value %q", p.TradeWindow))
+	} else if p.DTEMax > 0 && (p.DTEMin != lo || p.DTEMax != hi) {
+		errs = append(errs, fmt.Sprintf("dte_min/dte_max (%d..%d) disagree with trade_window %q (%d..%d)", p.DTEMin, p.DTEMax, p.TradeWindow, lo, hi))
+	}
+	if p.DTEMin < 0 || (p.DTEMax > 0 && p.DTEMax < p.DTEMin) {
+		errs = append(errs, fmt.Sprintf("invalid dte bounds: dte_min=%d dte_max=%d", p.DTEMin, p.DTEMax))
+	}
 	requireEnum(&missing, &errs, string(p.Bias), "bias",
 		string(BiasBullish), string(BiasBearish), string(BiasUnknown))
 	requireEnum(&missing, &errs, string(p.Goal), "goal",
@@ -72,6 +83,15 @@ func Validate(p Packet) ValidationResult {
 		if c.EstimatedDebit <= 0 && c.EstimatedCredit <= 0 {
 			missing = append(missing, prefix+".estimated_debit_or_credit")
 		}
+		if c.LongLegBid > 0 && c.LongLegAsk > 0 && c.LongLegBid > c.LongLegAsk {
+			errs = append(errs, prefix+".long_leg_bid cannot exceed long_leg_ask")
+		}
+		if c.ShortLegBid > 0 && c.ShortLegAsk > 0 && c.ShortLegBid > c.ShortLegAsk {
+			errs = append(errs, prefix+".short_leg_bid cannot exceed short_leg_ask")
+		}
+		if c.LongLegType != "" && c.ShortLegType != "" && c.LongLegType != c.ShortLegType {
+			errs = append(errs, prefix+".long_leg_type must match short_leg_type")
+		}
 	}
 
 	if p.TemplateMode {
@@ -105,7 +125,7 @@ func requireString(missing *[]string, value, field string) {
 }
 
 func requirePositive(missing *[]string, value float64, field string) {
-	if value <= 0 {
+	if math.IsNaN(value) || math.IsInf(value, 0) || value <= 0 {
 		*missing = append(*missing, field)
 	}
 }

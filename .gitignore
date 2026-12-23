@@ -33,7 +33,7 @@ go.work.sum
 .cache/
 
 # Local build outputs
-options-scout
+/options-scout
 
 # Generated runtime artifacts
 cmd/options-scout/runs/

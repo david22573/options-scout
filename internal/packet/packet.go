@@ -71,6 +71,8 @@ type Packet struct {
 	Timestamp        string            `json:"timestamp"`
 	AccountMaxRisk   float64           `json:"account_max_risk"`
 	TradeWindow      TradeWindow       `json:"trade_window"`
+	DTEMin           int               `json:"dte_min,omitempty"`
+	DTEMax           int               `json:"dte_max,omitempty"`
 	Bias             Bias              `json:"bias"`
 	Goal             Goal              `json:"goal"`
 	TemplateMode     bool              `json:"template_mode,omitempty"`
@@ -101,28 +103,49 @@ type Setup struct {
 	TriggerLevel      float64   `json:"trigger_level"`
 	InvalidationLevel float64   `json:"invalidation_level"`
 	ConfirmationNotes string    `json:"confirmation_notes"`
+	EarningsKnown     *bool     `json:"earnings_known,omitempty"`
 	EarningsSoon      bool      `json:"earnings_soon"`
+	NextEarningsDate  string    `json:"next_earnings_date,omitempty"`
 	MajorNews         string    `json:"major_news"`
 }
 
 type OptionCandidate struct {
-	StrategyHint         StrategyHint `json:"strategy_hint"`
-	Expiration           string       `json:"expiration"`
-	LongLegType          OptionType   `json:"long_leg_type"`
-	LongLegStrike        float64      `json:"long_leg_strike"`
-	LongLegBid           float64      `json:"long_leg_bid"`
-	LongLegAsk           float64      `json:"long_leg_ask"`
-	LongLegVolume        int          `json:"long_leg_volume"`
-	LongLegOpenInterest  int          `json:"long_leg_open_interest"`
-	ShortLegType         OptionType   `json:"short_leg_type"`
-	ShortLegStrike       float64      `json:"short_leg_strike"`
-	ShortLegBid          float64      `json:"short_leg_bid"`
-	ShortLegAsk          float64      `json:"short_leg_ask"`
-	ShortLegVolume       int          `json:"short_leg_volume"`
-	ShortLegOpenInterest int          `json:"short_leg_open_interest"`
-	EstimatedDebit       float64      `json:"estimated_debit"`
-	EstimatedCredit      float64      `json:"estimated_credit"`
-	Notes                string       `json:"notes"`
+	StrategyHint           StrategyHint `json:"strategy_hint"`
+	Expiration             string       `json:"expiration"`
+	LongContractID         string       `json:"long_contract_id,omitempty"`
+	LongLegType            OptionType   `json:"long_leg_type"`
+	LongLegStrike          float64      `json:"long_leg_strike"`
+	LongLegBid             float64      `json:"long_leg_bid"`
+	LongLegAsk             float64      `json:"long_leg_ask"`
+	LongBidSize            int          `json:"long_bid_size,omitempty"`
+	LongAskSize            int          `json:"long_ask_size,omitempty"`
+	LongQuoteTimestamp     string       `json:"long_quote_timestamp,omitempty"`
+	LongLegVolume          int          `json:"long_leg_volume"`
+	LongVolumeDate         string       `json:"long_volume_date,omitempty"`
+	LongLegOpenInterest    int          `json:"long_leg_open_interest"`
+	LongOpenInterestDate   string       `json:"long_open_interest_date,omitempty"`
+	LongDeliverableShares  int          `json:"long_deliverable_shares,omitempty"`
+	LongDeliverableType    string       `json:"long_deliverable_type,omitempty"`
+	ShortContractID        string       `json:"short_contract_id,omitempty"`
+	ShortLegType           OptionType   `json:"short_leg_type"`
+	ShortLegStrike         float64      `json:"short_leg_strike"`
+	ShortLegBid            float64      `json:"short_leg_bid"`
+	ShortLegAsk            float64      `json:"short_leg_ask"`
+	ShortBidSize           int          `json:"short_bid_size,omitempty"`
+	ShortAskSize           int          `json:"short_ask_size,omitempty"`
+	ShortQuoteTimestamp    string       `json:"short_quote_timestamp,omitempty"`
+	ShortLegVolume         int          `json:"short_leg_volume"`
+	ShortVolumeDate        string       `json:"short_volume_date,omitempty"`
+	ShortLegOpenInterest   int          `json:"short_leg_open_interest"`
+	ShortOpenInterestDate  string       `json:"short_open_interest_date,omitempty"`
+	ShortDeliverableShares int          `json:"short_deliverable_shares,omitempty"`
+	ShortDeliverableType   string       `json:"short_deliverable_type,omitempty"`
+	QuoteFeed              string       `json:"quote_feed,omitempty"`
+	Indicative             bool         `json:"indicative,omitempty"`
+	Adjusted               bool         `json:"adjusted,omitempty"`
+	EstimatedDebit         float64      `json:"estimated_debit"`
+	EstimatedCredit        float64      `json:"estimated_credit"`
+	Notes                  string       `json:"notes"`
 }
 
 type ValidationResult struct {

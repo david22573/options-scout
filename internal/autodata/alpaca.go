@@ -1,10 +1,12 @@
 package autodata
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -14,23 +16,73 @@ import (
 	"github.com/davidmiguel22573/options-scout/internal/optionsdata"
 )
 
-const alpacaBaseURL = "https://data.alpaca.markets"
+const (
+	alpacaBaseURL        = "https://data.alpaca.markets"
+	alpacaTradingBaseURL = "https://paper-api.alpaca.markets"
+)
+
+// AlpacaOptions configures endpoints, retries, pagination bounds, and clock injection for AlpacaProvider.
+type AlpacaOptions struct {
+	DataBaseURL    string
+	TradingBaseURL string
+	HTTPClient     *http.Client
+	NowFn          func() time.Time
+	MaxPages       int
+	MaxRetries     int
+	RetryDelay     time.Duration
+}
 
 type AlpacaProvider struct {
-	apiKey      string
-	apiSecret   string
-	stockFeed   string
-	optionsFeed string
-	client      *http.Client
+	apiKey         string
+	apiSecret      string
+	stockFeed      string
+	optionsFeed    string
+	dataBaseURL    string
+	tradingBaseURL string
+	client         *http.Client
+	nowFn          func() time.Time
+	maxPages       int
+	maxRetries     int
+	retryDelay     time.Duration
 }
 
 func NewAlpacaProvider(cfg config.DataConfig) *AlpacaProvider {
+	return NewAlpacaProviderWithOptions(cfg, AlpacaOptions{})
+}
+
+func NewAlpacaProviderWithOptions(cfg config.DataConfig, opts AlpacaOptions) *AlpacaProvider {
+	client := opts.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
+	nowFn := opts.NowFn
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	maxPages := opts.MaxPages
+	if maxPages <= 0 {
+		maxPages = 50
+	}
+	maxRetries := opts.MaxRetries
+	if maxRetries <= 0 {
+		maxRetries = 3
+	}
+	retryDelay := opts.RetryDelay
+	if retryDelay <= 0 {
+		retryDelay = 200 * time.Millisecond
+	}
 	return &AlpacaProvider{
-		apiKey:      cfg.AlpacaAPIKey,
-		apiSecret:   cfg.AlpacaAPISecret,
-		stockFeed:   defaultString(cfg.AlpacaFeed, "iex"),
-		optionsFeed: defaultString(cfg.OptionsFeed, "opra"),
-		client:      &http.Client{Timeout: 15 * time.Second},
+		apiKey:         cfg.AlpacaAPIKey,
+		apiSecret:      cfg.AlpacaAPISecret,
+		stockFeed:      defaultString(cfg.AlpacaFeed, "iex"),
+		optionsFeed:    defaultString(cfg.OptionsFeed, "opra"),
+		dataBaseURL:    strings.TrimRight(defaultString(opts.DataBaseURL, alpacaBaseURL), "/"),
+		tradingBaseURL: strings.TrimRight(defaultString(opts.TradingBaseURL, alpacaTradingBaseURL), "/"),
+		client:         client,
+		nowFn:          nowFn,
+		maxPages:       maxPages,
+		maxRetries:     maxRetries,
+		retryDelay:     retryDelay,
 	}
 }
 
@@ -41,7 +93,7 @@ func (p *AlpacaProvider) Name() string {
 func (p *AlpacaProvider) Quote(symbol string) (*marketdata.Quote, error) {
 	path := fmt.Sprintf("/v2/stocks/%s/snapshot", url.PathEscape(strings.ToUpper(symbol)))
 	var payload stockSnapshotResponse
-	if err := p.get(path, url.Values{"feed": []string{p.stockFeed}}, &payload); err != nil {
+	if err := p.getWithRetry(context.Background(), p.dataBaseURL, path, url.Values{"feed": []string{p.stockFeed}}, &payload); err != nil {
 		return nil, err
 	}
 
@@ -84,22 +136,105 @@ func (p *AlpacaProvider) IntradayCandles(symbol, resolution string, count int) (
 }
 
 func (p *AlpacaProvider) Chain(symbol string) (*optionsdata.Chain, error) {
-	path := fmt.Sprintf("/v1beta1/options/snapshots/%s", url.PathEscape(strings.ToUpper(symbol)))
-	var payload optionChainResponse
-	if err := p.get(path, url.Values{"feed": []string{p.optionsFeed}}, &payload); err != nil {
-		return nil, err
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	return p.ChainWithContext(ctx, symbol)
+}
+
+// ChainWithContext fetches the full paginated option snapshot chain with bounded retries,
+// repeated-token protection, deduplication, and explicit partial-data reporting.
+func (p *AlpacaProvider) ChainWithContext(ctx context.Context, symbol string) (*optionsdata.Chain, error) {
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	path := fmt.Sprintf("/v1beta1/options/snapshots/%s", url.PathEscape(sym))
+	asOf := p.nowFn()
+
+	dedup := make(map[string]optionSnapshot)
+	seenTokens := make(map[string]struct{})
+	pageToken := ""
+	pagesFetched := 0
+	partial := false
+	partialReason := ""
+
+	for {
+		q := url.Values{
+			"feed":  []string{p.optionsFeed},
+			"limit": []string{"1000"},
+		}
+		if pageToken != "" {
+			q.Set("page_token", pageToken)
+		}
+
+		var payload optionChainResponse
+		err := p.getWithRetry(ctx, p.dataBaseURL, path, q, &payload)
+		if err != nil {
+			if pagesFetched == 0 {
+				return nil, err
+			}
+			partial = true
+			partialReason = fmt.Sprintf("page %d fetch failed: %v", pagesFetched+1, err)
+			break
+		}
+		pagesFetched++
+
+		snapshots := payload.Snapshots
+		if len(snapshots) == 0 {
+			snapshots = payload.RootSnapshots
+		}
+		for k, v := range snapshots {
+			dedup[strings.ToUpper(strings.TrimSpace(k))] = v
+		}
+
+		next := strings.TrimSpace(payload.NextPageToken)
+		if next == "" {
+			break
+		}
+		if _, seen := seenTokens[next]; seen {
+			partial = true
+			partialReason = "REPEATED_PAGE_TOKEN"
+			break
+		}
+		if pagesFetched >= p.maxPages {
+			partial = true
+			partialReason = "MAX_PAGES_EXCEEDED"
+			break
+		}
+		seenTokens[next] = struct{}{}
+		pageToken = next
 	}
 
-	snapshots := payload.Snapshots
-	if len(snapshots) == 0 {
-		snapshots = payload.RootSnapshots
-	}
-	if len(snapshots) == 0 {
-		return nil, fmt.Errorf("alpaca options chain: no snapshots returned for %s", symbol)
+	if len(dedup) == 0 {
+		return nil, fmt.Errorf("alpaca options chain: no snapshots returned for %s", sym)
 	}
 
-	chain := &optionsdata.Chain{Symbol: strings.ToUpper(symbol)}
-	for contractSymbol, snap := range snapshots {
+	// Best-effort metadata enrichment from documented /v2/options/contracts endpoint.
+	metaMap, metaPartial, metaReason := p.fetchContractMetadata(ctx, sym)
+	if metaPartial && !partial {
+		// Snapshot chain is complete; track missing metadata as unknown per contract rather than fabricating values.
+		_ = metaReason
+	}
+
+	contractSymbols := make([]string, 0, len(dedup))
+	for cs := range dedup {
+		contractSymbols = append(contractSymbols, cs)
+	}
+	sort.Strings(contractSymbols)
+
+	coverage := "COMPLETE"
+	if partial {
+		coverage = "PARTIAL"
+	}
+	chain := &optionsdata.Chain{
+		Symbol:         sym,
+		AsOf:           asOf,
+		Feed:           p.optionsFeed,
+		Partial:        partial,
+		PartialReason:  partialReason,
+		PagesFetched:   pagesFetched,
+		CoverageStatus: coverage,
+	}
+
+	for _, contractSymbol := range contractSymbols {
+		snap := dedup[contractSymbol]
 		expiration, strike, optionType, err := parseOptionSymbol(contractSymbol)
 		if err != nil {
 			continue
@@ -107,36 +242,150 @@ func (p *AlpacaProvider) Chain(symbol string) (*optionsdata.Chain, error) {
 		bid := firstPositive(snap.LatestQuote.BidPrice, snap.BidPrice)
 		ask := firstPositive(snap.LatestQuote.AskPrice, snap.AskPrice)
 		mid := 0.0
-		if bid > 0 && ask > 0 {
+		if bid > 0 && ask > 0 && ask >= bid {
 			mid = (bid + ask) / 2
 		}
-		volume := firstPositiveInt(snap.LatestTrade.Size, snap.Day.Volume, snap.Volume)
-		openInterest := firstPositiveInt(snap.OpenInterest, snap.OpenInterestAlt)
-		iv := firstPositive(snap.ImpliedVolatility, snap.IV)
-		delta := snap.Greeks.Delta
-		theta := snap.Greeks.Theta
-		dte := int(expiration.Sub(time.Now()).Hours()/24) + 1
 
+		// NEVER substitute latestTrade.s for daily contract volume.
+		dailyVol, volDate, volKnown := extractDailyVolume(snap)
+		openInterest, oiDate, oiKnown := extractOpenInterest(snap)
+
+		deliverableShares := 0
+		multiplier := 0
+		deliverableType := "unknown"
+		if meta, ok := metaMap[contractSymbol]; ok {
+			if !oiKnown && meta.OpenInterest != nil {
+				if parsed, err := strconv.Atoi(strings.TrimSpace(*meta.OpenInterest)); err == nil && parsed >= 0 {
+					openInterest = parsed
+					oiDate = meta.OpenInterestDate
+					oiKnown = true
+				}
+			}
+			if sizeVal, err := strconv.Atoi(strings.TrimSpace(meta.Size)); err == nil && sizeVal > 0 {
+				deliverableShares = sizeVal
+				multiplier = sizeVal
+				if sizeVal == 100 {
+					deliverableType = "standard"
+				} else {
+					deliverableType = "non_standard"
+				}
+			}
+		}
+
+		feed := strings.TrimSpace(snap.LatestQuote.Feed)
+		if feed == "" {
+			feed = p.optionsFeed
+		}
+		indicative := snap.Indicative || strings.EqualFold(feed, "indicative")
+		qts := parseTimestamp(snap.LatestQuote.Timestamp)
+		lastTradeTS := parseTimestamp(snap.LatestTrade.Timestamp)
+
+		dte := optionsdata.CalendarDTE(asOf, expiration)
 		chain.Contracts = append(chain.Contracts, optionsdata.Contract{
-			Symbol:       contractSymbol,
-			Expiration:   expiration,
-			Strike:       strike,
-			OptionType:   optionType,
-			Bid:          bid,
-			Ask:          ask,
-			Mid:          mid,
-			Volume:       volume,
-			OpenInterest: openInterest,
-			IV:           iv,
-			Delta:        delta,
-			Theta:        theta,
-			DTE:          dte,
+			Symbol:             sym,
+			ContractID:         contractSymbol,
+			Expiration:         expiration,
+			Strike:             strike,
+			OptionType:         optionType,
+			Bid:                bid,
+			Ask:                ask,
+			Mid:                mid,
+			BidSize:            snap.LatestQuote.BidSize,
+			AskSize:            snap.LatestQuote.AskSize,
+			QuoteTimestamp:     qts,
+			QuoteFeed:          feed,
+			Indicative:         indicative,
+			LastTradeSize:      snap.LatestTrade.Size,
+			LastTradeTimestamp: lastTradeTS,
+			Volume:             dailyVol,
+			VolumeDate:         volDate,
+			VolumeKnown:        volKnown,
+			OpenInterest:       openInterest,
+			OpenInterestDate:   oiDate,
+			OpenInterestKnown:  oiKnown,
+			IV:                 firstPositive(snap.ImpliedVolatility, snap.IV),
+			Delta:              snap.Greeks.Delta,
+			Theta:              snap.Greeks.Theta,
+			DTE:                dte,
+			Multiplier:         multiplier,
+			DeliverableShares:  deliverableShares,
+			DeliverableType:    deliverableType,
 		})
 	}
 	if len(chain.Contracts) == 0 {
-		return nil, fmt.Errorf("alpaca options chain: no parseable contracts returned for %s", symbol)
+		return nil, fmt.Errorf("alpaca options chain: no parseable contracts returned for %s", sym)
 	}
 	return chain, nil
+}
+
+func (p *AlpacaProvider) fetchContractMetadata(ctx context.Context, symbol string) (map[string]optionContractMeta, bool, string) {
+	out := make(map[string]optionContractMeta)
+	if p.tradingBaseURL == "" {
+		return out, true, "NO_TRADING_BASE_URL"
+	}
+	seenTokens := make(map[string]struct{})
+	pageToken := ""
+	pages := 0
+	for {
+		q := url.Values{
+			"underlying_symbols": []string{symbol},
+			"limit":              []string{"1000"},
+		}
+		if pageToken != "" {
+			q.Set("page_token", pageToken)
+		}
+		var payload optionContractsResponse
+		if err := p.getWithRetry(ctx, p.tradingBaseURL, "/v2/options/contracts", q, &payload); err != nil {
+			return out, true, err.Error()
+		}
+		pages++
+		for _, c := range payload.OptionContracts {
+			key := strings.ToUpper(strings.TrimSpace(c.Symbol))
+			if key != "" {
+				out[key] = c
+			}
+		}
+		next := strings.TrimSpace(payload.NextPageToken)
+		if next == "" {
+			break
+		}
+		if _, seen := seenTokens[next]; seen {
+			return out, true, "REPEATED_PAGE_TOKEN"
+		}
+		if pages >= p.maxPages {
+			return out, true, "MAX_PAGES_EXCEEDED"
+		}
+		seenTokens[next] = struct{}{}
+		pageToken = next
+	}
+	return out, false, ""
+}
+
+func extractDailyVolume(snap optionSnapshot) (vol int, date string, known bool) {
+	if snap.DailyBar != nil && snap.DailyBar.Volume != nil {
+		d := ""
+		if ts := parseTimestamp(snap.DailyBar.Timestamp); !ts.IsZero() {
+			d = ts.In(optionsdata.ExchangeLocation()).Format("2006-01-02")
+		}
+		return int(*snap.DailyBar.Volume), d, true
+	}
+	if snap.Day != nil && snap.Day.Volume != nil {
+		return *snap.Day.Volume, snap.Day.Date, true
+	}
+	if snap.Volume != nil {
+		return *snap.Volume, "", true
+	}
+	return 0, "", false
+}
+
+func extractOpenInterest(snap optionSnapshot) (oi int, date string, known bool) {
+	if snap.OpenInterest != nil {
+		return *snap.OpenInterest, snap.OpenInterestDate, true
+	}
+	if snap.OpenInterestAlt != nil {
+		return *snap.OpenInterestAlt, snap.OpenInterestDate, true
+	}
+	return 0, "", false
 }
 
 func (p *AlpacaProvider) MarketClock() (*ClockInfo, error) {
@@ -146,7 +395,11 @@ func (p *AlpacaProvider) MarketClock() (*ClockInfo, error) {
 		NextOpen  string `json:"next_open"`
 		NextClose string `json:"next_close"`
 	}
-	if err := p.get("/v2/clock", nil, &payload); err != nil {
+	base := p.tradingBaseURL
+	if base == "" {
+		base = p.dataBaseURL
+	}
+	if err := p.getWithRetry(context.Background(), base, "/v2/clock", nil, &payload); err != nil {
 		return nil, err
 	}
 	return &ClockInfo{
@@ -162,7 +415,7 @@ func (p *AlpacaProvider) bars(symbol, timeframe string, count int) ([]marketdata
 		count = 1
 	}
 	var payload stockBarsResponse
-	err := p.get("/v2/stocks/bars", url.Values{
+	err := p.getWithRetry(context.Background(), p.dataBaseURL, "/v2/stocks/bars", url.Values{
 		"symbols":   []string{strings.ToUpper(symbol)},
 		"timeframe": []string{timeframe},
 		"limit":     []string{strconv.Itoa(count)},
@@ -187,15 +440,37 @@ func (p *AlpacaProvider) bars(symbol, timeframe string, count int) ([]marketdata
 	return candles, nil
 }
 
-func (p *AlpacaProvider) get(path string, query url.Values, dst any) error {
-	u := alpacaBaseURL + path
+func (p *AlpacaProvider) getWithRetry(ctx context.Context, baseURL, path string, query url.Values, dst any) error {
+	var lastErr error
+	for attempt := 0; attempt <= p.maxRetries; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(p.retryDelay * time.Duration(attempt)):
+			}
+		}
+		retryable, err := p.getOnce(ctx, baseURL, path, query, dst)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if !retryable {
+			return err
+		}
+	}
+	return lastErr
+}
+
+func (p *AlpacaProvider) getOnce(ctx context.Context, baseURL, path string, query url.Values, dst any) (bool, error) {
+	u := baseURL + path
 	if len(query) > 0 {
 		u += "?" + query.Encode()
 	}
 
-	req, err := http.NewRequest(http.MethodGet, u, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("APCA-API-KEY-ID", p.apiKey)
@@ -203,26 +478,27 @@ func (p *AlpacaProvider) get(path string, query url.Values, dst any) error {
 
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("alpaca request failed: %w", err)
+		return true, fmt.Errorf("alpaca request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
+		retryable := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
 		var apiErr struct {
 			Message string `json:"message"`
 			Code    int    `json:"code"`
 		}
 		_ = json.NewDecoder(resp.Body).Decode(&apiErr)
 		if apiErr.Message != "" {
-			return fmt.Errorf("alpaca request failed: %s", apiErr.Message)
+			return retryable, fmt.Errorf("alpaca request failed (http %d): %s", resp.StatusCode, apiErr.Message)
 		}
-		return fmt.Errorf("alpaca request failed: http %d", resp.StatusCode)
+		return retryable, fmt.Errorf("alpaca request failed: http %d", resp.StatusCode)
 	}
 
 	if err := json.NewDecoder(resp.Body).Decode(dst); err != nil {
-		return fmt.Errorf("alpaca decode failed: %w", err)
+		return false, fmt.Errorf("alpaca decode failed: %w", err)
 	}
-	return nil
+	return false, nil
 }
 
 type stockSnapshotResponse struct {
@@ -245,6 +521,11 @@ type barRow struct {
 	Volume    float64 `json:"v"`
 }
 
+type optionDailyBar struct {
+	Timestamp string   `json:"t"`
+	Volume    *float64 `json:"v"`
+}
+
 type snapshotTrade struct {
 	Timestamp string  `json:"t"`
 	Price     float64 `json:"p"`
@@ -254,18 +535,22 @@ type snapshotTrade struct {
 type snapshotQuote struct {
 	Timestamp string  `json:"t"`
 	BidPrice  float64 `json:"bp"`
+	BidSize   int     `json:"bs"`
 	AskPrice  float64 `json:"ap"`
+	AskSize   int     `json:"as"`
+	Feed      string  `json:"feed,omitempty"`
 }
 
 type optionChainResponse struct {
 	Snapshots     map[string]optionSnapshot `json:"snapshots"`
+	NextPageToken string                    `json:"next_page_token"`
 	RootSnapshots map[string]optionSnapshot `json:"-"`
 }
 
 func (r *optionChainResponse) UnmarshalJSON(data []byte) error {
 	type alias optionChainResponse
 	var withWrapper alias
-	if err := json.Unmarshal(data, &withWrapper); err == nil && len(withWrapper.Snapshots) > 0 {
+	if err := json.Unmarshal(data, &withWrapper); err == nil && (len(withWrapper.Snapshots) > 0 || withWrapper.NextPageToken != "") {
 		*r = optionChainResponse(withWrapper)
 		return nil
 	}
@@ -278,26 +563,44 @@ func (r *optionChainResponse) UnmarshalJSON(data []byte) error {
 }
 
 type optionSnapshot struct {
-	LatestQuote       snapshotQuote `json:"latestQuote"`
-	LatestTrade       snapshotTrade `json:"latestTrade"`
-	Greeks            greeks        `json:"greeks"`
-	Day               optionDay     `json:"day"`
-	BidPrice          float64       `json:"bid_price"`
-	AskPrice          float64       `json:"ask_price"`
-	OpenInterest      int           `json:"open_interest"`
-	OpenInterestAlt   int           `json:"oi"`
-	Volume            int           `json:"volume"`
-	ImpliedVolatility float64       `json:"implied_volatility"`
-	IV                float64       `json:"iv"`
+	LatestQuote       snapshotQuote   `json:"latestQuote"`
+	LatestTrade       snapshotTrade   `json:"latestTrade"`
+	DailyBar          *optionDailyBar `json:"dailyBar,omitempty"`
+	Greeks            greeks          `json:"greeks"`
+	Day               *optionDay      `json:"day,omitempty"`
+	BidPrice          float64         `json:"bid_price"`
+	AskPrice          float64         `json:"ask_price"`
+	OpenInterest      *int            `json:"open_interest,omitempty"`
+	OpenInterestAlt   *int            `json:"oi,omitempty"`
+	OpenInterestDate  string          `json:"open_interest_date,omitempty"`
+	Volume            *int            `json:"volume,omitempty"`
+	ImpliedVolatility float64         `json:"implied_volatility"`
+	IV                float64         `json:"iv"`
+	Indicative        bool            `json:"indicative,omitempty"`
 }
 
 type optionDay struct {
-	Volume int `json:"volume"`
+	Volume *int   `json:"volume,omitempty"`
+	Date   string `json:"date,omitempty"`
 }
 
 type greeks struct {
 	Delta float64 `json:"delta"`
 	Theta float64 `json:"theta"`
+}
+
+type optionContractsResponse struct {
+	OptionContracts []optionContractMeta `json:"option_contracts"`
+	NextPageToken   string               `json:"next_page_token"`
+}
+
+type optionContractMeta struct {
+	Symbol           string  `json:"symbol"`
+	RootSymbol       string  `json:"root_symbol"`
+	Size             string  `json:"size"`
+	OpenInterest     *string `json:"open_interest"`
+	OpenInterestDate string  `json:"open_interest_date"`
+	Tradable         bool    `json:"tradable"`
 }
 
 func normalizeTimeframe(resolution string) string {
@@ -368,15 +671,6 @@ func defaultString(v, fallback string) string {
 }
 
 func firstPositive(values ...float64) float64 {
-	for _, v := range values {
-		if v > 0 {
-			return v
-		}
-	}
-	return 0
-}
-
-func firstPositiveInt(values ...int) int {
 	for _, v := range values {
 		if v > 0 {
 			return v

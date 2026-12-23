@@ -1,35 +1,48 @@
 # options-scout
 
-> Liquid, defined-risk options spread recommender. No auto-trading. Default output: **WAIT**.
+> Read-only, defined-risk options spread scanner and research harness. No auto-trading. Default output: **WAIT**.
 
 ## What It Does
 
-`options-scout` scans a liquid watchlist and recommends one of:
+`options-scout` scans liquid defined-risk vertical debit spreads (with opt-in small-account simulation controls), supports deterministic offline replay, and defaults to **WAIT** unless hard data, risk, exposure, and out-of-sample forecast validation gates pass.
 
-```text
-CALL_DEBIT_SPREAD
-PUT_DEBIT_SPREAD
-BEAR_CALL_CREDIT_SPREAD
-BULL_PUT_CREDIT_SPREAD
-WAIT
-```
+Every recommendation or scan candidate includes contract IDs, conservative entry/exit pricing, spread friction, fees, max risk, max profit, expiry breakeven, exit plan, and assignment risk disclosures. All execution is manual. See [SAFETY.md](SAFETY.md).
 
-Every recommendation includes entry trigger, invalidation level, max risk, max profit, and breakeven. All execution is manual. See [SAFETY.md](SAFETY.md).
+> **Safety & Assignment Disclosures:**
+> - **Manual close before expiry:** Planned exit is **1 trading session prior to expiration at 15:30 ET** (or **12:30 ET** on early-close days). Do **NOT** hold the short leg into expiration.
+> - **Early assignment risk:** Short options carry early assignment risk (especially deep ITM or ahead of ex-dividend dates) and pin risk near expiration.
 
 ## Quick Start
 
 ```bash
-# Build
+# Build from source (never rely on an archived binary)
 GOWORK=off go build -buildvcs=false -o options-scout ./cmd/options-scout
 
-# Recommend a single symbol (V1: uses a manual chain file)
-./options-scout recommend --symbol QQQ --manual-chain examples/chain_QQQ.json --max-risk 150
+# Offline read-only small-account scan (synthetic PFE replay fixture)
+./options-scout scan \
+  --watchlist configs/watchlists/pfe_fixture.yaml \
+  --profile small-account \
+  --as-of 2026-07-06T10:30:00-04:00 \
+  --replay-dir examples/replay/pfe_small_account \
+  --direction both \
+  --top 5 \
+  --json
 
-# Nightly watchlist scan
-./options-scout nightly --watchlist configs/watchlists/liquid_core.yaml
+# Purged walk-forward forecast research evaluation (reports data gaps / WAIT when exit quotes are missing)
+./options-scout eval-forecast --archive-dir examples/replay/pfe_small_account --json
 
-# Morning confirmation
-./options-scout morning --watchlist configs/watchlists/liquid_core.yaml --dte-min 1 --dte-max 7
+# Offline snapshot collector (also supports live read-only provider when configured)
+./options-scout collect \
+  --watchlist configs/watchlists/pfe_fixture.yaml \
+  --replay-dir examples/replay/pfe_small_account \
+  --as-of 2026-07-06T10:30:00-04:00 \
+  --out-dir /tmp/pfe_capture
+
+# Single-packet evaluation
+./options-scout recommend-packet --packet examples/packets/qqq_good_call_packet.json --max-risk 50 --no-journal
+
+# Redacted environment status
+./options-scout env-check
 
 # Journal review stats
 ./options-scout review
@@ -39,29 +52,50 @@ GOWORK=off go build -buildvcs=false -o options-scout ./cmd/options-scout
 
 | Command | Purpose |
 |---------|---------|
-| `recommend` | Single-symbol: best spread or WAIT |
-| `nightly` | Build conditional trade plans for tomorrow |
-| `morning` | Confirm yesterday's plans into entries or WAIT |
+| `scan` | Read-only deterministic debit spread scanner with offline replay, profile caps, exposure ledger, and coverage disclosure |
+| `collect` | Capture timestamped read-only chains, underlying bars, and clock into a replay archive |
+| `eval-forecast` | Purged walk-forward forecast research evaluation with untouched holdout, Brier score, calibration, stress sensitivity, and explicit data gaps |
+| `auto-packet` | Build a validated packet from market data |
+| `auto-plan` | Night-before planning only; never outputs a live entry |
+| `auto-recommend` | Build packet, evaluate, apply session policy, and enforce `DailyLimitCheck` |
+| `recommend-packet` | Evaluate a filled manual recommendation packet |
+| `packet-template` | Generate a blank manual intake packet |
+| `packet-validate` | Validate a filled manual intake packet |
+| `market-clock` | Print market session and data freshness status |
+| `morning-ready` | Print readiness diagnostics for live recommendations |
+| `recommend` | **[LEGACY HEURISTIC]** Single-symbol V1 heuristic scoring — excluded from validated rankings |
+| `morning` | **[LEGACY HEURISTIC]** Watchlist V1 heuristic scoring — excluded from validated rankings |
+| `nightly` | Build conditional watchlist plans for tomorrow |
 | `snapshot` | Save market snapshot JSON |
 | `journal` | Append a decision record |
 | `grade` | Update outcome on a journal entry |
 | `review` | Print journal performance stats |
 
-## Scoring Model (100 points)
+## Opt-In Small-Account Profile (`small-account`)
 
-| Component | Weight |
-|-----------|--------|
-| Liquidity | 0–25 |
-| Setup | 0–25 |
-| Market Context | 0–20 |
-| Option Quality | 0–20 |
-| Risk/Reward | 0–10 |
+> **Disclaimer:** `configs/profiles/small_account_50.yaml` contains **proposed simulation settings — not proven trading rules**. Existing `configs/config.yaml` (`$150` per trade) remains untouched and compatible.
 
-Thresholds:
-- **85–100**: A setup → enter
-- **70–84**: B setup → enter
-- **60–69**: Watch only
-- **0–59**: WAIT
+| Setting | Value |
+|---------|-------|
+| Capital | `$50.00` |
+| Preferred risk | `$10.00` |
+| Hard cap (per trade / day / open) | `$15.00` all-in |
+| Max open positions / same direction | `1` / `1` |
+| DTE window | `7–21` exchange-local calendar days |
+| Strategies / directions | Standard 100-share `CALL_DEBIT_SPREAD`, `PUT_DEBIT_SPREAD` (`both` directions) |
+| Widths | `$0.50`, `$1.00`, `$2.00` |
+| Max bid-ask spread per leg | `10%` of midpoint |
+| Liquidity minimums | OI `>= 100`, daily volume `>= 10` (never substitutes last trade size) |
+| Entry / Exit pricing | Conservative `long ask - short bid` entry; `long bid - short ask` exit (no midpoint fills) |
+| Fees (explicit) | `$0.50` commission + `$0.04` regulatory fee per leg (`$2.16` round-trip); unknown costs rejected |
+| Event coverage | Rejects unmodeled/unknown earnings coverage |
+| Exposure ledger | Requires dated account snapshot or explicit paper starting state; missing/stale = `WAIT` |
+
+A CLI flag (`--max-risk`) can tighten a profile cap but can **never** silently raise it.
+
+## Legacy Heuristic Scoring (Excluded from Validated Rankings)
+
+The `recommend` and `morning` commands retain the original V1 100-point fixed-point heuristic (`setup`, `market context`, `option quality`, `risk/reward`). They are labeled `[LEGACY HEURISTIC]` in CLI help and Markdown output and are **excluded** from validated rankings and forecast qualification.
 
 ## V1 Workflow
 

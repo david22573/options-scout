@@ -48,6 +48,31 @@ GOWORK=off go build -buildvcs=false -o options-scout ./cmd/options-scout
 ./options-scout review
 ```
 
+## Phase 3 Research & Data Utilities
+
+```bash
+# Read-only historical SIP daily bars + corporate actions for Phase C research (writes gitignored data/research/)
+python3 scripts/fetch_directional_data.py
+
+# Cache or replay official Alpaca trading calendar (/v2/calendar, includes early closes)
+./options-scout calendar --refresh --start 2026-01-01 --end 2026-12-31 --cache data/calendar/alpaca_calendar.json
+./options-scout calendar --json   # offline deterministic replay from cache
+
+# Pre-registered underlying directional research (walk-forward, purged labels, untouched holdout)
+./options-scout direction-research --archive-dir data/research \
+  --protocol docs/DIRECTIONAL_RESEARCH_PROTOCOL.md \
+  --out docs/directional_research_results.json
+
+# Read-only data capability audit + contract metadata probes (sanitized, no secrets printed)
+python3 scripts/audit_data_capabilities.py
+python3 scripts/probe_contracts_trading_readonly.py
+```
+
+Earnings coverage: `FINNHUB_API_KEY` enables the official Finnhub earnings adapter for live scans;
+without it coverage is explicitly unavailable and `UNKNOWN_EARNINGS_COVERAGE` blocks qualified
+recommendations. Historical option bid/ask quotes are unavailable under the current credentials;
+forecast evaluation remains `WAIT` with null unverified metrics.
+
 ## Commands
 
 | Command | Purpose |

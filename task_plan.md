@@ -1,12 +1,12 @@
 # Options Scout — Task Plan
 Created: 2026-06-25
-Updated: 2026-06-25
+Updated: 2026-12-23
 
 ## Goal
 Build `options-scout` Go CLI: liquid, defined-risk options spread recommender.
 No live trading. Manual execution only. WAIT is default output.
 
-## Status: V2 Small-Account Read-Only Scanner & Research Harness Implemented (Forecast Unverified — WAIT)
+## Status: V3 Feed Provenance, Calendar/Earnings & Directional Research Baseline Complete — Directional Forecast Unverified (WAIT; 0 research candidates)
 
 ## Milestones
 | # | Name | Status |
@@ -25,6 +25,11 @@ No live trading. Manual execution only. WAIT is default output.
 | M12 | Offline replay, `collect`, `scan` CLI, synthetic PFE fixture & permutation tests | complete |
 | M13 | Purged walk-forward forecast harness (`eval-forecast`) + data-gap disclosure | complete |
 | M14 | Real multi-month historical OPRA option-quote archive collection | pending (external data needed) |
+| M15 | Options feed provenance + deliverables/multiplier/OI metadata remediation | complete |
+| M16 | Alpaca `/v2/calendar` cache + deterministic calendar replay | complete |
+| M17 | Earnings provider interface + Finnhub adapter + explicit unavailable state | complete (no FINNHUB_API_KEY configured; unknown coverage still blocks) |
+| M18 | Phase C underlying directional research (SIP daily bars, HIP pre-registered protocol, walk-forward, holdout) | complete (0 research candidates; no directional skill; options execution unverified) |
+| M19 | Historical OPRA option bid/ask archive for options forecast validation | pending (external data needed) |
 
 ## Build & Verify Commands
 ```bash
@@ -52,3 +57,7 @@ GOWORK=off go vet ./...
 | 2026-06-25 | Manual chain first (no live API) | Proves spread math before API complexity |
 | 2026-06-25 | shopspring/decimal for money math | Avoids float rounding on options pricing |
 | 2026-06-25 | GOWORK=off for builds | Parent go.work at ~/Github doesn't include this module yet |
+
+| 2026-12-23 | Calendar via read-only Alpaca /v2/calendar cache; earnings via Finnhub adapter with explicit unavailable state | Avoid fabricated calendar/earnings coverage; preserve WAIT blocker |
+| 2026-12-23 | Directional research protocol frozen before holdout (SHA-256 c83e1793...) | Prevent holdout tuning / lookahead bias |
+| 2026-12-23 | Directional models: L2 logistic + empirical decile exceedance/quantiles | Small-sample robust directional probabilities; no directional candidates passed |

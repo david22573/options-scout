@@ -141,6 +141,8 @@ type OptionCandidate struct {
 	ShortDeliverableShares int          `json:"short_deliverable_shares,omitempty"`
 	ShortDeliverableType   string       `json:"short_deliverable_type,omitempty"`
 	QuoteFeed              string       `json:"quote_feed,omitempty"`
+	RequestedFeed          string       `json:"requested_feed,omitempty"`
+	QuoteFeedProvenance    string       `json:"quote_feed_provenance,omitempty"`
 	Indicative             bool         `json:"indicative,omitempty"`
 	Adjusted               bool         `json:"adjusted,omitempty"`
 	EstimatedDebit         float64      `json:"estimated_debit"`

@@ -33,22 +33,24 @@ type BuildInput struct {
 
 // CandidateEvaluation captures full evaluation telemetry for both passed and rejected spread pairs.
 type CandidateEvaluation struct {
-	Symbol           string                   `json:"symbol"`
-	Candidate        packet.OptionCandidate   `json:"candidate"`
-	SpreadLabel      string                   `json:"spread_label"`
-	DTE              int                      `json:"dte"`
-	LongContractID   string                   `json:"long_contract_id"`
-	ShortContractID  string                   `json:"short_contract_id"`
-	QuoteSource      string                   `json:"quote_source"`
-	QuoteFeed        string                   `json:"quote_feed,omitempty"`
-	QuoteAgeSec      *float64                 `json:"quote_age_seconds,omitempty"`
-	LegSkewSec       *float64                 `json:"leg_skew_seconds,omitempty"`
-	Pricing          *risk.DebitSpreadPricing `json:"pricing,omitempty"`
-	Passed           bool                     `json:"passed"`
-	Reasons          []string                 `json:"reasons,omitempty"`
-	Score            float64                  `json:"score"`
-	LongStrikeMilli  int64                    `json:"-"`
-	ShortStrikeMilli int64                    `json:"-"`
+	Symbol              string                   `json:"symbol"`
+	Candidate           packet.OptionCandidate   `json:"candidate"`
+	SpreadLabel         string                   `json:"spread_label"`
+	DTE                 int                      `json:"dte"`
+	LongContractID      string                   `json:"long_contract_id"`
+	ShortContractID     string                   `json:"short_contract_id"`
+	QuoteSource         string                   `json:"quote_source"`
+	QuoteFeed           string                   `json:"quote_feed,omitempty"`
+	RequestedFeed       string                   `json:"requested_feed,omitempty"`
+	QuoteFeedProvenance string                   `json:"quote_feed_provenance,omitempty"`
+	QuoteAgeSec         *float64                 `json:"quote_age_seconds,omitempty"`
+	LegSkewSec          *float64                 `json:"leg_skew_seconds,omitempty"`
+	Pricing             *risk.DebitSpreadPricing `json:"pricing,omitempty"`
+	Passed              bool                     `json:"passed"`
+	Reasons             []string                 `json:"reasons,omitempty"`
+	Score               float64                  `json:"score"`
+	LongStrikeMilli     int64                    `json:"-"`
+	ShortStrikeMilli    int64                    `json:"-"`
 }
 
 type BuildResult struct {
@@ -488,6 +490,14 @@ func evaluatePair(
 	if feed == "" {
 		feed = short.QuoteFeed
 	}
+	requestedFeed := long.RequestedFeed
+	if requestedFeed == "" {
+		requestedFeed = short.RequestedFeed
+	}
+	feedProvenance := long.QuoteFeedProvenance
+	if feedProvenance == "" {
+		feedProvenance = short.QuoteFeedProvenance
+	}
 
 	cand := packet.OptionCandidate{
 		StrategyHint:           hint,
@@ -519,6 +529,8 @@ func evaluatePair(
 		ShortDeliverableShares: short.DeliverableShares,
 		ShortDeliverableType:   short.DeliverableType,
 		QuoteFeed:              feed,
+		RequestedFeed:          requestedFeed,
+		QuoteFeedProvenance:    feedProvenance,
 		Indicative:             long.Indicative || short.Indicative,
 		Adjusted:               (long.Adjusted != nil && *long.Adjusted) || (short.Adjusted != nil && *short.Adjusted),
 		Notes:                  "AUTO_PACKET",
@@ -531,16 +543,18 @@ func evaluatePair(
 	}
 
 	ev := CandidateEvaluation{
-		Symbol:           symbol,
-		Candidate:        cand,
-		SpreadLabel:      risk.FormatSpreadLabel(long.Strike, short.Strike, string(optType), exp),
-		DTE:              dte,
-		LongContractID:   longID,
-		ShortContractID:  shortID,
-		QuoteSource:      source,
-		QuoteFeed:        feed,
-		LongStrikeMilli:  longMilli,
-		ShortStrikeMilli: shortMilli,
+		Symbol:              symbol,
+		Candidate:           cand,
+		SpreadLabel:         risk.FormatSpreadLabel(long.Strike, short.Strike, string(optType), exp),
+		DTE:                 dte,
+		LongContractID:      longID,
+		ShortContractID:     shortID,
+		QuoteSource:         source,
+		QuoteFeed:           feed,
+		RequestedFeed:       requestedFeed,
+		QuoteFeedProvenance: feedProvenance,
+		LongStrikeMilli:     longMilli,
+		ShortStrikeMilli:    shortMilli,
 	}
 
 	var reasons []string

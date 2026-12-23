@@ -45,3 +45,8 @@ runs/reports/
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Local market data archives and research cache
+data/
+__pycache__/
+*.pyc

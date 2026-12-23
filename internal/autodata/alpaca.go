@@ -154,6 +154,7 @@ func (p *AlpacaProvider) ChainWithContext(ctx context.Context, symbol string) (*
 	pagesFetched := 0
 	partial := false
 	partialReason := ""
+	requestedFeed := strings.TrimSpace(p.optionsFeed)
 
 	for {
 		q := url.Values{
@@ -206,27 +207,66 @@ func (p *AlpacaProvider) ChainWithContext(ctx context.Context, symbol string) (*
 		return nil, fmt.Errorf("alpaca options chain: no snapshots returned for %s", sym)
 	}
 
-	// Best-effort metadata enrichment from documented /v2/options/contracts endpoint.
-	metaMap, metaPartial, metaReason := p.fetchContractMetadata(ctx, sym)
-	if metaPartial && !partial {
-		// Snapshot chain is complete; track missing metadata as unknown per contract rather than fabricating values.
-		_ = metaReason
-	}
-
 	contractSymbols := make([]string, 0, len(dedup))
 	for cs := range dedup {
 		contractSymbols = append(contractSymbols, cs)
 	}
 	sort.Strings(contractSymbols)
 
+	// Best-effort metadata enrichment from documented /v2/options/contracts endpoint
+	// (active list first, then per-symbol fallback so inactive/expired contracts resolve).
+	metaMap, _, _ := p.fetchContractMetadata(ctx, sym, contractSymbols)
+
+	// Determine returned quote-feed provenance from payload markers only. Never infer "opra"
+	// just because it was requested.
+	returnedFeeds := map[string]struct{}{}
+	returnedCount := 0
+	for _, cs := range contractSymbols {
+		if f := strings.ToLower(strings.TrimSpace(dedup[cs].LatestQuote.Feed)); f != "" {
+			returnedFeeds[f] = struct{}{}
+			returnedCount++
+		}
+	}
+	returnedFeed := ""
+	feedProvenance := "UNVERIFIED"
+	if len(returnedFeeds) == 1 {
+		for f := range returnedFeeds {
+			returnedFeed = f
+		}
+		if returnedCount == len(contractSymbols) {
+			feedProvenance = "RETURNED"
+		} else {
+			feedProvenance = "PARTIAL_RETURNED"
+		}
+	} else if len(returnedFeeds) > 1 {
+		returnedFeed = "MIXED"
+		feedProvenance = "PARTIAL_RETURNED"
+	}
+	entitlement := "UNVERIFIED"
+	if returnedFeed != "" && returnedFeed != "MIXED" && requestedFeed != "" {
+		if strings.EqualFold(returnedFeed, requestedFeed) {
+			entitlement = "VERIFIED"
+		} else {
+			entitlement = "MISMATCH"
+		}
+	}
+
 	coverage := "COMPLETE"
 	if partial {
 		coverage = "PARTIAL"
 	}
+	chainFeed := returnedFeed
+	if chainFeed == "" {
+		chainFeed = requestedFeed // legacy field reflects request; provenance below distinguishes it
+	}
 	chain := &optionsdata.Chain{
 		Symbol:         sym,
 		AsOf:           asOf,
-		Feed:           p.optionsFeed,
+		Feed:           chainFeed,
+		RequestedFeed:  requestedFeed,
+		ReturnedFeed:   returnedFeed,
+		FeedProvenance: feedProvenance,
+		Entitlement:    entitlement,
 		Partial:        partial,
 		PartialReason:  partialReason,
 		PagesFetched:   pagesFetched,
@@ -253,6 +293,12 @@ func (p *AlpacaProvider) ChainWithContext(ctx context.Context, symbol string) (*
 		deliverableShares := 0
 		multiplier := 0
 		deliverableType := "unknown"
+		deliverableKnown := false
+		var deliverableDetails []optionsdata.Deliverable
+		contractStatus := ""
+		var tradable *bool
+		style := ""
+		var adjusted *bool
 		if meta, ok := metaMap[contractSymbol]; ok {
 			if !oiKnown && meta.OpenInterest != nil {
 				if parsed, err := strconv.Atoi(strings.TrimSpace(*meta.OpenInterest)); err == nil && parsed >= 0 {
@@ -261,55 +307,95 @@ func (p *AlpacaProvider) ChainWithContext(ctx context.Context, symbol string) (*
 					oiKnown = true
 				}
 			}
+			if len(meta.Deliverables) > 0 {
+				deliverableDetails = meta.Deliverables
+				deliverableKnown = true
+				if amt, err := strconv.Atoi(strings.TrimSpace(meta.Deliverables[0].Amount)); err == nil && amt > 0 {
+					deliverableShares = amt
+				}
+			}
 			if sizeVal, err := strconv.Atoi(strings.TrimSpace(meta.Size)); err == nil && sizeVal > 0 {
-				deliverableShares = sizeVal
+				if deliverableShares == 0 {
+					deliverableShares = sizeVal
+				}
 				multiplier = sizeVal
-				if sizeVal == 100 {
+			}
+			if multVal, err := strconv.Atoi(strings.TrimSpace(meta.Multiplier)); err == nil && multVal > 0 {
+				multiplier = multVal
+			}
+			contractStatus = meta.Status
+			tradableVal := meta.Tradable
+			tradable = &tradableVal
+			style = meta.Style
+			// Standard 100-share equity deliverable classification from explicit metadata.
+			probe := optionsdata.Contract{DeliverableDetails: deliverableDetails, DeliverableKnown: deliverableKnown, Multiplier: multiplier, DeliverableShares: deliverableShares}
+			if len(deliverableDetails) > 0 {
+				if okStd, _ := optionsdata.IsStandard100ShareContract(probe, true); okStd {
 					deliverableType = "standard"
 				} else {
 					deliverableType = "non_standard"
+					t := true
+					adjusted = &t
 				}
+			} else if deliverableShares == 100 && (multiplier == 100 || multiplier == 0) {
+				deliverableType = "standard"
+			} else if deliverableShares > 0 || multiplier > 0 || deliverableKnown {
+				deliverableType = "non_standard"
+				t := true
+				adjusted = &t
 			}
 		}
 
-		feed := strings.TrimSpace(snap.LatestQuote.Feed)
-		if feed == "" {
-			feed = p.optionsFeed
+		returnedFeedForContract := strings.ToLower(strings.TrimSpace(snap.LatestQuote.Feed))
+		feedProv := "UNVERIFIED"
+		if returnedFeedForContract != "" {
+			feedProv = "RETURNED"
 		}
-		indicative := snap.Indicative || strings.EqualFold(feed, "indicative")
+		indicative := snap.Indicative || strings.EqualFold(returnedFeedForContract, "indicative") || strings.EqualFold(requestedFeed, "indicative")
 		qts := parseTimestamp(snap.LatestQuote.Timestamp)
 		lastTradeTS := parseTimestamp(snap.LatestTrade.Timestamp)
 
 		dte := optionsdata.CalendarDTE(asOf, expiration)
 		chain.Contracts = append(chain.Contracts, optionsdata.Contract{
-			Symbol:             sym,
-			ContractID:         contractSymbol,
-			Expiration:         expiration,
-			Strike:             strike,
-			OptionType:         optionType,
-			Bid:                bid,
-			Ask:                ask,
-			Mid:                mid,
-			BidSize:            snap.LatestQuote.BidSize,
-			AskSize:            snap.LatestQuote.AskSize,
-			QuoteTimestamp:     qts,
-			QuoteFeed:          feed,
-			Indicative:         indicative,
-			LastTradeSize:      snap.LatestTrade.Size,
-			LastTradeTimestamp: lastTradeTS,
-			Volume:             dailyVol,
-			VolumeDate:         volDate,
-			VolumeKnown:        volKnown,
-			OpenInterest:       openInterest,
-			OpenInterestDate:   oiDate,
-			OpenInterestKnown:  oiKnown,
-			IV:                 firstPositive(snap.ImpliedVolatility, snap.IV),
-			Delta:              snap.Greeks.Delta,
-			Theta:              snap.Greeks.Theta,
-			DTE:                dte,
-			Multiplier:         multiplier,
-			DeliverableShares:  deliverableShares,
-			DeliverableType:    deliverableType,
+			Symbol:              sym,
+			ContractID:          contractSymbol,
+			Expiration:          expiration,
+			Strike:              strike,
+			OptionType:          optionType,
+			Bid:                 bid,
+			Ask:                 ask,
+			Mid:                 mid,
+			BidSize:             snap.LatestQuote.BidSize,
+			AskSize:             snap.LatestQuote.AskSize,
+			QuoteTimestamp:      qts,
+			QuoteFeed:           returnedFeedForContract,
+			RequestedFeed:       requestedFeed,
+			QuoteFeedProvenance: feedProv,
+			Indicative:          indicative,
+			LastTradeSize:       snap.LatestTrade.Size,
+			LastTradeTimestamp:  lastTradeTS,
+			Volume:              dailyVol,
+			VolumeDate:          volDate,
+			VolumeKnown:         volKnown,
+			OpenInterest:        openInterest,
+			OpenInterestDate:    oiDate,
+			OpenInterestKnown:   oiKnown,
+			IV:                  firstPositive(snap.ImpliedVolatility, snap.ImpliedVolatilitySnake, snap.IV),
+			Delta:               snap.Greeks.Delta,
+			Gamma:               snap.Greeks.Gamma,
+			Theta:               snap.Greeks.Theta,
+			Vega:                snap.Greeks.Vega,
+			Rho:                 snap.Greeks.Rho,
+			DTE:                 dte,
+			Multiplier:          multiplier,
+			DeliverableShares:   deliverableShares,
+			DeliverableType:     deliverableType,
+			DeliverableKnown:    deliverableKnown,
+			DeliverableDetails:  deliverableDetails,
+			Status:              contractStatus,
+			Tradable:            tradable,
+			Style:               style,
+			Adjusted:            adjusted,
 		})
 	}
 	if len(chain.Contracts) == 0 {
@@ -318,17 +404,20 @@ func (p *AlpacaProvider) ChainWithContext(ctx context.Context, symbol string) (*
 	return chain, nil
 }
 
-func (p *AlpacaProvider) fetchContractMetadata(ctx context.Context, symbol string) (map[string]optionContractMeta, bool, string) {
+func (p *AlpacaProvider) fetchContractMetadata(ctx context.Context, symbol string, needed []string) (map[string]optionContractMeta, bool, string) {
 	out := make(map[string]optionContractMeta)
 	if p.tradingBaseURL == "" {
 		return out, true, "NO_TRADING_BASE_URL"
 	}
+	partial := false
+	reason := ""
 	seenTokens := make(map[string]struct{})
 	pageToken := ""
 	pages := 0
 	for {
 		q := url.Values{
 			"underlying_symbols": []string{symbol},
+			"status":             []string{"active"},
 			"limit":              []string{"1000"},
 		}
 		if pageToken != "" {
@@ -336,7 +425,9 @@ func (p *AlpacaProvider) fetchContractMetadata(ctx context.Context, symbol strin
 		}
 		var payload optionContractsResponse
 		if err := p.getWithRetry(ctx, p.tradingBaseURL, "/v2/options/contracts", q, &payload); err != nil {
-			return out, true, err.Error()
+			partial = true
+			reason = err.Error()
+			break
 		}
 		pages++
 		for _, c := range payload.OptionContracts {
@@ -350,15 +441,61 @@ func (p *AlpacaProvider) fetchContractMetadata(ctx context.Context, symbol strin
 			break
 		}
 		if _, seen := seenTokens[next]; seen {
-			return out, true, "REPEATED_PAGE_TOKEN"
+			partial = true
+			reason = "REPEATED_PAGE_TOKEN"
+			break
 		}
 		if pages >= p.maxPages {
-			return out, true, "MAX_PAGES_EXCEEDED"
+			partial = true
+			reason = "MAX_PAGES_EXCEEDED"
+			break
 		}
 		seenTokens[next] = struct{}{}
 		pageToken = next
 	}
-	return out, false, ""
+
+	// Per-symbol lookup resolves inactive/expired contracts (status=expired returns empty on
+	// Alpaca; the documented path endpoint works for both active and inactive symbols) and
+	// supplies deliverables omitted from list responses where available.
+	for _, raw := range needed {
+		key := strings.ToUpper(strings.TrimSpace(raw))
+		if key == "" {
+			continue
+		}
+		if _, ok := out[key]; ok {
+			continue
+		}
+		meta, err := p.lookupContract(ctx, key)
+		if err != nil {
+			partial = true
+			if reason == "" {
+				reason = err.Error()
+			}
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(meta.Symbol), key) {
+			out[key] = *meta
+		}
+	}
+	return out, partial, reason
+}
+
+// lookupContract fetches contract metadata by OCC symbol from the read-only Trading API.
+// It works for both active and inactive/expired contracts; status=expired must not be used
+// for enumeration because Alpaca returns an empty list for that filter.
+func (p *AlpacaProvider) lookupContract(ctx context.Context, contractSymbol string) (*optionContractMeta, error) {
+	sym := strings.ToUpper(strings.TrimSpace(contractSymbol))
+	if sym == "" {
+		return nil, fmt.Errorf("empty contract symbol")
+	}
+	if p.tradingBaseURL == "" {
+		return nil, fmt.Errorf("no trading base URL")
+	}
+	var meta optionContractMeta
+	if err := p.getWithRetry(ctx, p.tradingBaseURL, "/v2/options/contracts/"+url.PathEscape(sym), nil, &meta); err != nil {
+		return nil, err
+	}
+	return &meta, nil
 }
 
 func extractDailyVolume(snap optionSnapshot) (vol int, date string, known bool) {
@@ -563,20 +700,21 @@ func (r *optionChainResponse) UnmarshalJSON(data []byte) error {
 }
 
 type optionSnapshot struct {
-	LatestQuote       snapshotQuote   `json:"latestQuote"`
-	LatestTrade       snapshotTrade   `json:"latestTrade"`
-	DailyBar          *optionDailyBar `json:"dailyBar,omitempty"`
-	Greeks            greeks          `json:"greeks"`
-	Day               *optionDay      `json:"day,omitempty"`
-	BidPrice          float64         `json:"bid_price"`
-	AskPrice          float64         `json:"ask_price"`
-	OpenInterest      *int            `json:"open_interest,omitempty"`
-	OpenInterestAlt   *int            `json:"oi,omitempty"`
-	OpenInterestDate  string          `json:"open_interest_date,omitempty"`
-	Volume            *int            `json:"volume,omitempty"`
-	ImpliedVolatility float64         `json:"implied_volatility"`
-	IV                float64         `json:"iv"`
-	Indicative        bool            `json:"indicative,omitempty"`
+	LatestQuote            snapshotQuote   `json:"latestQuote"`
+	LatestTrade            snapshotTrade   `json:"latestTrade"`
+	DailyBar               *optionDailyBar `json:"dailyBar,omitempty"`
+	Greeks                 greeks          `json:"greeks"`
+	Day                    *optionDay      `json:"day,omitempty"`
+	BidPrice               float64         `json:"bid_price"`
+	AskPrice               float64         `json:"ask_price"`
+	OpenInterest           *int            `json:"open_interest,omitempty"`
+	OpenInterestAlt        *int            `json:"oi,omitempty"`
+	OpenInterestDate       string          `json:"open_interest_date,omitempty"`
+	Volume                 *int            `json:"volume,omitempty"`
+	ImpliedVolatility      float64         `json:"impliedVolatility"`
+	ImpliedVolatilitySnake float64         `json:"implied_volatility"`
+	IV                     float64         `json:"iv"`
+	Indicative             bool            `json:"indicative,omitempty"`
 }
 
 type optionDay struct {
@@ -586,7 +724,10 @@ type optionDay struct {
 
 type greeks struct {
 	Delta float64 `json:"delta"`
+	Gamma float64 `json:"gamma"`
 	Theta float64 `json:"theta"`
+	Vega  float64 `json:"vega"`
+	Rho   float64 `json:"rho"`
 }
 
 type optionContractsResponse struct {
@@ -595,12 +736,25 @@ type optionContractsResponse struct {
 }
 
 type optionContractMeta struct {
-	Symbol           string  `json:"symbol"`
-	RootSymbol       string  `json:"root_symbol"`
-	Size             string  `json:"size"`
-	OpenInterest     *string `json:"open_interest"`
-	OpenInterestDate string  `json:"open_interest_date"`
-	Tradable         bool    `json:"tradable"`
+	ID               string                    `json:"id"`
+	Symbol           string                    `json:"symbol"`
+	Name             string                    `json:"name"`
+	Status           string                    `json:"status"`
+	RootSymbol       string                    `json:"root_symbol"`
+	UnderlyingSymbol string                    `json:"underlying_symbol"`
+	ExpirationDate   string                    `json:"expiration_date"`
+	Type             string                    `json:"type"`
+	Style            string                    `json:"style"`
+	StrikePrice      string                    `json:"strike_price"`
+	Multiplier       string                    `json:"multiplier"`
+	Size             string                    `json:"size"`
+	OpenInterest     *string                   `json:"open_interest"`
+	OpenInterestDate string                    `json:"open_interest_date"`
+	ClosePrice       *string                   `json:"close_price"`
+	ClosePriceDate   string                    `json:"close_price_date"`
+	PPIND            *bool                     `json:"ppind"`
+	Tradable         bool                      `json:"tradable"`
+	Deliverables     []optionsdata.Deliverable `json:"deliverables,omitempty"`
 }
 
 func normalizeTimeframe(resolution string) string {

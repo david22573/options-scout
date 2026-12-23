@@ -12,6 +12,7 @@ import (
 
 	"github.com/davidmiguel22573/options-scout/internal/autodata"
 	"github.com/davidmiguel22573/options-scout/internal/config"
+	"github.com/davidmiguel22573/options-scout/internal/earnings"
 	"github.com/davidmiguel22573/options-scout/internal/replay"
 	"github.com/davidmiguel22573/options-scout/internal/report"
 	"github.com/davidmiguel22573/options-scout/internal/risk"
@@ -75,6 +76,7 @@ func scanCmd() *cobra.Command {
 				provider       autodata.Provider
 				accountState   *risk.AccountState
 				exposureEvents []risk.ExposureEvent
+				earningsProv   earnings.Provider
 			)
 			if strings.TrimSpace(replayDir) != "" {
 				rp := replay.NewReplayProvider(replayDir, asOf)
@@ -91,6 +93,7 @@ func scanCmd() *cobra.Command {
 					return err
 				}
 				provider = p
+				earningsProv = earnings.NewFinnhubFromEnv()
 			} else {
 				return fmt.Errorf("specify --replay-dir for offline scan or --live for read-only live data")
 			}
@@ -126,6 +129,7 @@ func scanCmd() *cobra.Command {
 				StrictQuotes:   meta != nil || replayDir != "",
 				AccountState:   accountState,
 				ExposureEvents: exposureEvents,
+				Earnings:       earningsProv,
 			})
 			if err != nil {
 				return err

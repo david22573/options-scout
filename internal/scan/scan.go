@@ -11,6 +11,7 @@ import (
 
 	"github.com/davidmiguel22573/options-scout/internal/autodata"
 	"github.com/davidmiguel22573/options-scout/internal/config"
+	"github.com/davidmiguel22573/options-scout/internal/earnings"
 	"github.com/davidmiguel22573/options-scout/internal/packet"
 	"github.com/davidmiguel22573/options-scout/internal/replay"
 	"github.com/davidmiguel22573/options-scout/internal/risk"
@@ -36,6 +37,7 @@ type Options struct {
 	StrictQuotes   bool
 	AccountState   *risk.AccountState
 	ExposureEvents []risk.ExposureEvent
+	Earnings       earnings.Provider
 }
 
 // ForecastMetrics holds validated out-of-sample metrics or explicit null unverified status.
@@ -63,6 +65,8 @@ type ScanCandidate struct {
 	WidthUSD                  float64            `json:"width_usd"`
 	QuoteSource               string             `json:"quote_source"`
 	QuoteFeed                 string             `json:"quote_feed,omitempty"`
+	RequestedFeed             string             `json:"requested_feed,omitempty"`
+	QuoteFeedProvenance       string             `json:"quote_feed_provenance,omitempty"`
 	LongQuoteTimestamp        string             `json:"long_quote_timestamp,omitempty"`
 	ShortQuoteTimestamp       string             `json:"short_quote_timestamp,omitempty"`
 	QuoteAgeSeconds           *float64           `json:"quote_age_seconds,omitempty"`
@@ -269,6 +273,28 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 					in.EventSource = ef.Source
 				} else if cfg.Filters.RejectUnmodeledEarnings {
 					gaps = append(gaps, fmt.Sprintf("%s: earnings event coverage unknown (no events/%s.json)", symbol, symbol))
+				}
+			} else if opts.Earnings != nil {
+				cov, cerr := opts.Earnings.EarningsCoverage(symCtx, symbol, asOf)
+				switch {
+				case cerr != nil:
+					ek := false
+					in.EarningsKnown = &ek
+					gaps = append(gaps, fmt.Sprintf("%s: earnings coverage unavailable (%v)", symbol, cerr))
+				case cov.Unavailable || !cov.Known:
+					ek := false
+					in.EarningsKnown = &ek
+					reason := cov.Reason
+					if reason == "" {
+						reason = "UNKNOWN_EARNINGS_COVERAGE"
+					}
+					gaps = append(gaps, fmt.Sprintf("%s: earnings coverage unavailable (%s)", symbol, reason))
+				default:
+					ek := true
+					in.EarningsKnown = &ek
+					in.EarningsSoon = cov.EarningsSoon
+					in.NextEarningsDate = cov.NextEarningsDate
+					in.EventSource = cov.Source
 				}
 			} else if cfg.Filters.RejectUnmodeledEarnings {
 				gaps = append(gaps, fmt.Sprintf("%s: live earnings event feed not configured", symbol))
@@ -526,6 +552,8 @@ func toScanCandidate(ev autodata.CandidateEvaluation, sessionBlocks []string, ch
 		ShortStrike:              ev.Candidate.ShortLegStrike,
 		QuoteSource:              ev.QuoteSource,
 		QuoteFeed:                ev.QuoteFeed,
+		RequestedFeed:            ev.RequestedFeed,
+		QuoteFeedProvenance:      ev.QuoteFeedProvenance,
 		LongQuoteTimestamp:       ev.Candidate.LongQuoteTimestamp,
 		ShortQuoteTimestamp:      ev.Candidate.ShortQuoteTimestamp,
 		QuoteAgeSeconds:          ev.QuoteAgeSec,
@@ -730,9 +758,17 @@ func renderCandidateMD(sb *strings.Builder, c ScanCandidate) {
 	}
 	feed := c.QuoteFeed
 	if feed == "" {
-		feed = "unknown"
+		feed = "unverified"
 	}
-	sb.WriteString(fmt.Sprintf("- Quote source: `%s` | Feed: `%s` | Age: `%s`\n", c.QuoteSource, feed, quoteAge))
+	requestedFeed := c.RequestedFeed
+	if requestedFeed == "" {
+		requestedFeed = "unknown"
+	}
+	provenance := c.QuoteFeedProvenance
+	if provenance == "" {
+		provenance = "UNVERIFIED"
+	}
+	sb.WriteString(fmt.Sprintf("- Quote source: `%s` | Requested feed: `%s` | Returned feed: `%s` | Provenance: `%s` | Age: `%s`\n", c.QuoteSource, requestedFeed, feed, provenance, quoteAge))
 	sb.WriteString(fmt.Sprintf("- Entry debit: `$%s` (conservative ask-bid) | Midpoint (info only): `$%s` | Exit credit: `$%s`\n",
 		formatPricePrecision(c.ConservativeEntryDebit), formatPricePrecision(c.MidpointDebit), formatPricePrecision(c.ConservativeExitCredit)))
 	sb.WriteString(fmt.Sprintf("- Combined spread friction: `$%.2f` (%.2f%%)\n",

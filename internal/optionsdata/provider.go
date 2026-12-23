@@ -33,12 +33,36 @@ type Contract struct {
 	OpenInterestKnown  bool
 	IV                 float64 // implied volatility as decimal (0.35 = 35%)
 	Delta              float64
+	Gamma              float64
 	Theta              float64
+	Vega               float64
+	Rho                float64
 	DTE                int // calendar days to expiration in exchange-local time
 	Multiplier         int // standard equity option = 100
 	DeliverableShares  int // standard equity option = 100
 	DeliverableType    string
+	DeliverableKnown   bool
+	DeliverableDetails []Deliverable
+	Status             string
+	Tradable           *bool
+	Style              string
 	Adjusted           *bool
+	// RequestedFeed is the feed requested from the provider. QuoteFeed is the feed provenance
+	// actually returned in the payload (empty when the payload carries no feed marker).
+	RequestedFeed       string
+	QuoteFeedProvenance string // "RETURNED" | "UNVERIFIED" | "LEGACY_REQUESTED" | ""
+}
+
+// Deliverable describes an option contract's settlement deliverable as reported by the contract master.
+type Deliverable struct {
+	Type                 string `json:"type,omitempty"`
+	Symbol               string `json:"symbol,omitempty"`
+	AssetID              string `json:"asset_id,omitempty"`
+	Amount               string `json:"amount,omitempty"`
+	AllocationPercentage string `json:"allocation_percentage,omitempty"`
+	SettlementType       string `json:"settlement_type,omitempty"`
+	SettlementMethod     string `json:"settlement_method,omitempty"`
+	DelayedSettlement    bool   `json:"delayed_settlement,omitempty"`
 }
 
 // EffectiveID returns ContractID if present, otherwise Symbol.
@@ -68,6 +92,29 @@ func IsStandard100ShareContract(c Contract, requireExplicit bool) (bool, string)
 	if c.DeliverableShares != 0 && c.DeliverableShares != 100 {
 		return false, "NON_STANDARD_DELIVERABLE"
 	}
+	explicitDeliverable := false
+	if len(c.DeliverableDetails) > 0 {
+		if len(c.DeliverableDetails) != 1 {
+			return false, "NON_STANDARD_DELIVERABLE"
+		}
+		d := c.DeliverableDetails[0]
+		if !strings.EqualFold(strings.TrimSpace(d.Type), "equity") {
+			return false, "NON_STANDARD_DELIVERABLE"
+		}
+		amount, err := strconv.ParseFloat(strings.TrimSpace(d.Amount), 64)
+		if err != nil || amount != 100 {
+			return false, "NON_STANDARD_DELIVERABLE"
+		}
+		if strings.TrimSpace(d.AllocationPercentage) != "" {
+			alloc, err := strconv.ParseFloat(strings.TrimSpace(d.AllocationPercentage), 64)
+			if err != nil || alloc != 100 {
+				return false, "NON_STANDARD_DELIVERABLE"
+			}
+		}
+		explicitDeliverable = true
+	} else if c.DeliverableKnown {
+		return false, "UNKNOWN_DELIVERABLE"
+	}
 	if root, ok := ExtractOCCRoot(c.EffectiveID()); ok {
 		for _, r := range root {
 			if unicode.IsDigit(r) {
@@ -76,7 +123,7 @@ func IsStandard100ShareContract(c Contract, requireExplicit bool) (bool, string)
 		}
 	}
 	if requireExplicit {
-		explicit := c.DeliverableShares == 100 || c.Multiplier == 100 || dt == "standard"
+		explicit := explicitDeliverable || c.DeliverableShares == 100 || c.Multiplier == 100 || dt == "standard"
 		if !explicit {
 			return false, "UNKNOWN_DELIVERABLE"
 		}
@@ -131,7 +178,11 @@ type Chain struct {
 	Symbol         string
 	UnderlyingLast float64
 	AsOf           time.Time
-	Feed           string
+	Feed           string // effective returned feed when known, otherwise requested feed (legacy field)
+	RequestedFeed  string
+	ReturnedFeed   string
+	FeedProvenance string // "RETURNED" | "PARTIAL_RETURNED" | "UNVERIFIED"
+	Entitlement    string // "VERIFIED" | "MISMATCH" | "UNVERIFIED"
 	Partial        bool
 	PartialReason  string
 	PagesFetched   int

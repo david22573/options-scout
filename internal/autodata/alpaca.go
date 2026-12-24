@@ -97,23 +97,16 @@ func (p *AlpacaProvider) Quote(symbol string) (*marketdata.Quote, error) {
 		return nil, err
 	}
 
-	last := payload.LatestTrade.Price
+	last, ts := payload.LatestTrade.Price, parseTimestamp(payload.LatestTrade.Timestamp)
 	if last <= 0 {
-		last = payload.MinuteBar.Close
+		last, ts = payload.MinuteBar.Close, parseTimestamp(payload.MinuteBar.Timestamp)
 	}
 	if last <= 0 {
-		last = payload.DailyBar.Close
+		last, ts = payload.DailyBar.Close, parseTimestamp(payload.DailyBar.Timestamp)
 	}
-	if last <= 0 && payload.LatestQuote.BidPrice > 0 && payload.LatestQuote.AskPrice > 0 {
+	if last <= 0 && payload.LatestQuote.BidPrice > 0 && payload.LatestQuote.AskPrice >= payload.LatestQuote.BidPrice {
 		last = (payload.LatestQuote.BidPrice + payload.LatestQuote.AskPrice) / 2
-	}
-
-	ts := parseTimestamp(payload.LatestTrade.Timestamp)
-	if ts.IsZero() {
 		ts = parseTimestamp(payload.LatestQuote.Timestamp)
-	}
-	if ts.IsZero() {
-		ts = parseTimestamp(payload.MinuteBar.Timestamp)
 	}
 
 	return &marketdata.Quote{
@@ -269,10 +262,10 @@ func (p *AlpacaProvider) snapshotChain(ctx context.Context, symbol string, obser
 	}
 	entitlement := "UNVERIFIED"
 	if returnedFeed != "" && returnedFeed != "MIXED" && requestedFeed != "" {
-		if strings.EqualFold(returnedFeed, requestedFeed) {
-			entitlement = "VERIFIED"
-		} else {
+		if !strings.EqualFold(returnedFeed, requestedFeed) {
 			entitlement = "MISMATCH"
+		} else if feedProvenance == "RETURNED" {
+			entitlement = "VERIFIED"
 		}
 	}
 
@@ -301,11 +294,17 @@ func (p *AlpacaProvider) snapshotChain(ctx context.Context, symbol string, obser
 	for _, contractSymbol := range contractSymbols {
 		snap := dedup[contractSymbol]
 		expiration, strike, optionType, err := parseOptionSymbol(contractSymbol)
-		if err != nil {
+		root, ok := optionsdata.ExtractOCCRoot(contractSymbol)
+		if err != nil || !ok || strings.TrimSpace(root) != sym || strike <= 0 {
+			chain.Partial = true
+			chain.CoverageStatus = "PARTIAL"
+			if chain.PartialReason == "" {
+				chain.PartialReason = "INVALID_CONTRACT_SYMBOL"
+			}
 			continue
 		}
-		bid := firstPositive(snap.LatestQuote.BidPrice, snap.BidPrice)
-		ask := firstPositive(snap.LatestQuote.AskPrice, snap.AskPrice)
+		// Only the nested quote carries its timestamp, sizes and feed.
+		bid, ask := snap.LatestQuote.BidPrice, snap.LatestQuote.AskPrice
 		mid := 0.0
 		if bid > 0 && ask > 0 && ask >= bid {
 			mid = (bid + ask) / 2
@@ -353,7 +352,7 @@ func (p *AlpacaProvider) snapshotChain(ctx context.Context, symbol string, obser
 			tradable = &tradableVal
 			style = meta.Style
 			// Standard 100-share equity deliverable classification from explicit metadata.
-			probe := optionsdata.Contract{DeliverableDetails: deliverableDetails, DeliverableKnown: deliverableKnown, Multiplier: multiplier, DeliverableShares: deliverableShares}
+			probe := optionsdata.Contract{Symbol: sym, DeliverableDetails: deliverableDetails, DeliverableKnown: deliverableKnown, Multiplier: multiplier, DeliverableShares: deliverableShares}
 			if len(deliverableDetails) > 0 {
 				if okStd, _ := optionsdata.IsStandard100ShareContract(probe, true); okStd {
 					deliverableType = "standard"

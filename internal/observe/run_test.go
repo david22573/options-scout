@@ -211,3 +211,176 @@ func TestExitWindowDoesNotBackfillLateData(t *testing.T) {
 		t.Fatal("accepted future quote")
 	}
 }
+
+func TestCheckpointRequiresValidatedRecord(t *testing.T) {
+	for _, kind := range []string{"truncated", "renamed", "duplicate", "wrong_key", "extra_row"} {
+		t.Run(kind, func(t *testing.T) {
+			o := fixture(t)
+			if _, err := Run(t.Context(), o); err != nil {
+				t.Fatal(err)
+			}
+			r := readRecord(t, o.Dir)
+			path := filepath.Join(o.Dir, "replay_"+r.Key+".jsonl.gz")
+			var err error
+			switch kind {
+			case "truncated":
+				info, e := os.Stat(path)
+				if e != nil {
+					t.Fatal(e)
+				}
+				err = os.Truncate(path, info.Size()-1)
+			case "renamed":
+				err = os.Rename(path, filepath.Join(o.Dir, "verified-opra_"+r.Key+".jsonl.gz"))
+			case "duplicate":
+				b, e := os.ReadFile(path)
+				if e != nil {
+					t.Fatal(e)
+				}
+				err = os.WriteFile(filepath.Join(o.Dir, "unverified_"+r.Key+".jsonl.gz"), b, 0600)
+			default:
+				f, e := os.Create(path)
+				if e != nil {
+					t.Fatal(e)
+				}
+				z := gzip.NewWriter(f)
+				if kind == "wrong_key" {
+					r.Key = "other"
+				} else {
+					if e := json.NewEncoder(z).Encode(r); e != nil {
+						t.Fatal(e)
+					}
+				}
+				if e := json.NewEncoder(z).Encode(r); e != nil {
+					t.Fatal(e)
+				}
+				if e := z.Close(); e != nil {
+					t.Fatal(e)
+				}
+				err = f.Close()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := Run(t.Context(), o); err == nil || got.Written != 0 || got.Duplicates != 0 {
+				t.Fatal("corrupt checkpoint accepted", got)
+			}
+		})
+	}
+}
+
+func TestObservationCutoff(t *testing.T) {
+	o := fixture(t)
+	q, ch, err := o.Source.Observe(t.Context(), "PFE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := o.Now()
+	check := func() {
+		t.Helper()
+		if _, err := o.record("test", at, at, o.Calendar.Sessions[0], q, ch); err == nil {
+			t.Error("accepted future data")
+		}
+	}
+	q.Timestamp = at.Add(time.Nanosecond)
+	check()
+	q.Timestamp = at
+	ch.AsOf = at.Add(time.Second)
+	check()
+	ch.AsOf = at
+	ch.Contracts[0].OpenInterestDate = "2026-07-07"
+	check()
+}
+
+func TestFullArchiveValidatesEveryEntry(t *testing.T) {
+	o := fixture(t)
+	if err := os.MkdirAll(o.Dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a", "b", "c"} {
+		path := filepath.Join(o.Dir, name)
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(path, PilotBytes/2); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := Run(t.Context(), o); err != nil || got.Stop != "storage_limit" || got.Reserved != 3*reserved(PilotBytes/2) {
+		t.Fatal(got, err)
+	}
+	if err := os.Symlink("a", filepath.Join(o.Dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Run(t.Context(), o); err == nil {
+		t.Fatal("symlink in full archive accepted")
+	}
+}
+
+func TestReplayCannotRedateFutureChain(t *testing.T) {
+	at := fixture(t).Now()
+	if _, err := optionsdata.ParseChainJSON([]byte(`{"symbol":"PFE","as_of":"2026-07-06T14:30:01Z"}`), at); err == nil {
+		t.Fatal("future source as_of hidden")
+	}
+}
+
+func TestEnrichmentCannotClearAdjustment(t *testing.T) {
+	o := fixture(t)
+	_, ch, err := o.Source.Observe(t.Context(), "PFE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "PFE.json")
+	for _, tc := range []struct {
+		alreadyAdjusted bool
+		extra           string
+	}{
+		{true, `,"deliverable_details":[{"type":"equity","amount":"100"}]`},
+		{false, `,"adjusted":true`},
+	} {
+		c := &ch.Contracts[0]
+		c.Adjusted = &tc.alreadyAdjusted
+		c.DeliverableKnown = false
+		doc := `{"symbol":"PFE","as_of":"2026-07-06T14:30:00Z","source":"test","contracts":[{"contract_id":"PFE260717P00025500","strike":25.5,"option_type":"put","expiration":"2026-07-17"` + tc.extra + `}]}`
+		if err := os.WriteFile(path, []byte(doc), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := enrich(dir, ch, o.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if ok, _ := optionsdata.IsStandard100ShareContract(*c, true); ok {
+			t.Error("lost adjustment evidence")
+		}
+	}
+}
+
+func TestReplayCheckpointFeedCompatibility(t *testing.T) {
+	for _, feed := range []string{"fixture", "local"} {
+		o := fixture(t)
+		o.OptionsFeed = feed
+		if _, err := Run(t.Context(), o); err != nil {
+			t.Fatal(err)
+		}
+		if feed == "fixture" {
+			r := readRecord(t, o.Dir)
+			r.OptionsFeed = ""
+			f, err := os.Create(filepath.Join(o.Dir, r.Class+"_"+r.Key+".jsonl.gz"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			z := gzip.NewWriter(f)
+			if err := json.NewEncoder(z).Encode(r); err != nil {
+				t.Fatal(err)
+			}
+			if err := z.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got, err := Run(t.Context(), o); err != nil || got.Duplicates != 1 || got.Written != 0 {
+			t.Fatal(got, err)
+		}
+	}
+}

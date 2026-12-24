@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,7 +15,7 @@ import (
 
 const PilotBytes int64 = 100_000_000
 
-// One immutable segment per key. The committed filenames ARE the checkpoint.
+// One immutable segment per key. Only validated committed records form the checkpoint.
 // Incomplete temp files count against the quota but never suppress a retry.
 type archive struct {
 	dir  *os.File
@@ -50,19 +51,65 @@ func (a *archive) index() error {
 		if !f.Mode().IsRegular() {
 			return fmt.Errorf("expected dedicated flat archive, found %s", f.Name())
 		}
-		if f.Size() > PilotBytes-a.used {
-			a.used = PilotBytes
-			return nil
+		if f.Size() > PilotBytes {
+			return fmt.Errorf("archive file exceeds pilot cap: %s", f.Name())
 		}
 		a.used += reserved(f.Size())
 		if strings.HasSuffix(f.Name(), ".jsonl.gz") {
-			_, key, ok := strings.Cut(f.Name(), "_")
-			if ok {
-				a.keys[strings.TrimSuffix(key, ".jsonl.gz")] = true
+			key, err := checkpoint(filepath.Join(a.dir.Name(), f.Name()))
+			if err != nil {
+				return fmt.Errorf("invalid checkpoint %s: %w", f.Name(), err)
 			}
+			if a.keys[key] {
+				return fmt.Errorf("duplicate checkpoint %s", key)
+			}
+			a.keys[key] = true
 		}
 	}
 	return nil
+}
+
+// Decode through EOF to verify the gzip trailer and reject a second record.
+// A damaged checkpoint must neither suppress a retry nor be overwritten.
+func checkpoint(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	z, err := gzip.NewReader(f)
+	if err != nil {
+		return "", err
+	}
+	defer z.Close()
+	limited := &io.LimitedReader{R: z, N: PilotBytes + 1}
+	dec := json.NewDecoder(limited)
+	var r Record
+	if err := dec.Decode(&r); err != nil {
+		return "", err
+	}
+	if err := dec.Decode(new(json.RawMessage)); err != io.EOF || limited.N == 0 {
+		return "", fmt.Errorf("expected one intact record")
+	}
+	if r.Version != 1 || r.Decision != "WAIT" || r.Chain == nil || r.Underlying == nil || r.Underlying.Symbol != r.Chain.Symbol ||
+		len(r.Chain.Contracts) == 0 || r.Slot.IsZero() || r.Observed.Before(r.Slot) || r.Class != classify(r.Source, r.Chain) {
+		return "", fmt.Errorf("inconsistent record")
+	}
+	feed := r.OptionsFeed
+	if feed == "" {
+		// Earlier v1 records did not store the key's options feed separately.
+		feed = r.Chain.RequestedFeed
+		if r.Source == "replay" {
+			feed = "fixture"
+		}
+	}
+	if r.Source != "replay" && feed != r.Chain.RequestedFeed {
+		return "", fmt.Errorf("feed mismatch")
+	}
+	if r.Key != observationKey(r.Source, r.StockFeed, feed, r.Chain.Symbol, r.Slot) || filepath.Base(path) != r.Class+"_"+r.Key+".jsonl.gz" {
+		return "", fmt.Errorf("identity mismatch")
+	}
+	return r.Key, nil
 }
 
 // Reserve at least one 4 KiB block per nonempty file.
@@ -71,7 +118,14 @@ func reserved(n int64) int64 { return (n + 4095) / 4096 * 4096 }
 func (a *archive) append(ctx context.Context, r Record, limit int64) (int64, error) {
 	var buf bytes.Buffer
 	w := gzip.NewWriter(&buf)
-	if err := json.NewEncoder(w).Encode(r); err != nil {
+	data, err := json.Marshal(r)
+	if err != nil {
+		return 0, err
+	}
+	if int64(len(data))+1 > PilotBytes {
+		return 0, fmt.Errorf("record exceeds checkpoint decode bound")
+	}
+	if _, err := w.Write(append(data, '\n')); err != nil {
 		return 0, err
 	}
 	if err := w.Close(); err != nil {

@@ -1,0 +1,14 @@
+{
+  "protocol_version": "1.0.0",
+  "frozen_date": "2026-12-23",
+  "file": "phase4_spy_expected_move_protocol_v1.md",
+  "sha256": "d01a54d05835994f2b73d15ab2e2d62c1136630a455e71019041a03a45efe95c",
+  "universe": [
+    "SPY"
+  ],
+  "status": "frozen_design_only",
+  "study_run": false,
+  "new_holdout_included": false,
+  "decision": "WAIT",
+  "prompt_truncated": true
+}

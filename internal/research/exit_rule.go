@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"time"
 
+	"github.com/davidmiguel22573/options-scout/internal/config"
 	"github.com/davidmiguel22573/options-scout/internal/marketdata"
 	"github.com/davidmiguel22573/options-scout/internal/optionsdata"
 	"github.com/davidmiguel22573/options-scout/internal/replay"
@@ -93,7 +95,7 @@ type TradeObservation struct {
 type EvaluatedOutcome struct {
 	ObservationID           string   `json:"observation_id"`
 	HasActualExitQuote      bool     `json:"has_actual_exit_quote"`
-	ExitStatus              string   `json:"exit_status"` // "EVALUATED_EXIT_QUOTE" | "MISSING_HISTORICAL_EXIT_QUOTE" | "INDICATIVE_EXIT_QUOTE"
+	ExitStatus              string   `json:"exit_status"`
 	ExitRule                string   `json:"exit_rule"`
 	ConservativeExitCredit  *float64 `json:"conservative_exit_credit"`
 	NetPnLUSD               *float64 `json:"net_pnl_usd"`
@@ -113,7 +115,7 @@ func EvaluateExit(obs TradeObservation, rule FixedExitRule, stress SlippageStres
 	}
 	totalFees := (obs.EntryFeesUSD + obs.ExitFeesUSD) * feeMult
 	slipUSD := stress.ExtraSlippagePerLeg * 4 * 100 // 2 legs entry + 2 legs exit, 100 shares/contract
-	allInRisk := obs.ConservativeEntry*100 + totalFees + stress.ExtraSlippagePerLeg*2*100
+	allInRisk := obs.ConservativeEntry*100 + totalFees + slipUSD
 
 	out := EvaluatedOutcome{
 		ObservationID: obs.ObservationID,
@@ -143,12 +145,16 @@ func EvaluateExit(obs TradeObservation, rule FixedExitRule, stress SlippageStres
 		out.ExitStatus = "MISSING_HISTORICAL_EXIT_QUOTE"
 		return out
 	}
-	if lq.Indicative || sq.Indicative {
+	if lq.Indicative || sq.Indicative || strings.EqualFold(lq.QuoteFeed, "indicative") || strings.EqualFold(sq.QuoteFeed, "indicative") {
 		out.HasActualExitQuote = false
 		out.ExitStatus = "INDICATIVE_EXIT_QUOTE"
 		return out
 	}
 
+	if !validFixedExit(obs, rule, lq, sq) {
+		out.ExitStatus = "INVALID_HISTORICAL_EXIT_QUOTE"
+		return out
+	}
 	exitCredit := lq.Bid - sq.Ask
 	netPnL := (exitCredit-obs.ConservativeEntry)*100 - totalFees - slipUSD
 	ror := 0.0
@@ -167,6 +173,28 @@ func EvaluateExit(obs TradeObservation, rule FixedExitRule, stress SlippageStres
 	out.NetReturnOnRisk = &rr
 	out.PositiveNetPnL = &pos
 	return out
+}
+
+func validFixedExit(obs TradeObservation, rule FixedExitRule, long, short replay.ExitContractQuote) bool {
+	exp, err := time.Parse(time.DateOnly, obs.Expiration)
+	if err != nil {
+		return false
+	}
+	target := TargetExitTimestamp(exp, rule)
+	snap := obs.ExitQuotes
+	if _, err := time.Parse(time.DateOnly, obs.EntryDate); err != nil || obs.EntryDate > obs.ExitDate ||
+		obs.ExitDate != target.Format(time.DateOnly) || !snap.CapturedAt.Equal(target) ||
+		snap.Symbol != obs.Symbol || snap.ExitRule != rule.Name || obs.LongContractID == obs.ShortContractID {
+		return false
+	}
+	filters := config.SmallAccountProfile().Filters
+	valid := func(q replay.ExitContractQuote, id string) bool {
+		age := target.Sub(q.QuoteTimestamp)
+		return id != "" && q.ContractID == id && strings.EqualFold(q.QuoteFeed, "opra") &&
+			q.Bid > 0 && q.Ask >= q.Bid && !math.IsInf(q.Ask, 0) && age >= 0 && age <= time.Duration(filters.MaxOptionQuoteAgeSec)*time.Second
+	}
+	return valid(long, obs.LongContractID) && valid(short, obs.ShortContractID) &&
+		long.QuoteTimestamp.Sub(short.QuoteTimestamp).Abs() <= time.Duration(filters.MaxLegQuoteSkewSec)*time.Second
 }
 
 // PointInTimeFeatures captures strictly causal features available at or before decision time.

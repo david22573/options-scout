@@ -176,7 +176,7 @@ func ParseAlpacaCalendarJSON(data []byte, fetchedAt time.Time, source string) (*
 			return nil, fmt.Errorf("marketcalendar: invalid session date %q: %w", r.Date, err)
 		}
 		if seen[d] {
-			continue
+			return nil, fmt.Errorf("marketcalendar: duplicate date %s", d)
 		}
 		open, err := parseDateClock(d, r.Open, loc)
 		if err != nil {
@@ -189,7 +189,7 @@ func ParseAlpacaCalendarJSON(data []byte, fetchedAt time.Time, source string) (*
 		if !closeT.After(open) {
 			return nil, fmt.Errorf("marketcalendar: close not after open on %s", d)
 		}
-		early := closeT.Hour() < 16 || (closeT.Hour() == 16 && closeT.Minute() != 0)
+		early := closeT.Hour() < 16
 		frame.Sessions = append(frame.Sessions, Session{
 			Date:           d,
 			Open:           open,
@@ -210,6 +210,9 @@ func parseDateClock(dateStr, clock string, loc *time.Location) (time.Time, error
 	}
 	if strings.Contains(c, "T") {
 		if ts, err := time.Parse(time.RFC3339, c); err == nil {
+			if ts.In(loc).Format(time.DateOnly) != dateStr {
+				return time.Time{}, fmt.Errorf("clock outside session date")
+			}
 			return ts.In(loc), nil
 		}
 	}
@@ -231,6 +234,9 @@ func parseDateClock(dateStr, clock string, loc *time.Location) (time.Time, error
 		if err != nil {
 			return time.Time{}, err
 		}
+	}
+	if h < 0 || h > 23 || m < 0 || m > 59 || sec < 0 || sec > 59 {
+		return time.Time{}, fmt.Errorf("invalid clock %q", clock)
 	}
 	y, _ := strconv.Atoi(dateStr[0:4])
 	mo, _ := strconv.Atoi(dateStr[5:7])

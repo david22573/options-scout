@@ -66,6 +66,9 @@ func enrich(dir string, ch *optionsdata.Chain, at time.Time) (*Metadata, error) 
 		if !c.DeliverableKnown && len(v.DeliverableDetails) > 0 {
 			c.DeliverableDetails, c.DeliverableKnown = v.DeliverableDetails, true
 			c.DeliverableShares, c.DeliverableType, c.Multiplier = v.DeliverableShares, v.DeliverableType, v.Multiplier
+		}
+		// Positive evidence from either source survives missing or contrary metadata.
+		if v.Adjusted != nil && *v.Adjusted {
 			c.Adjusted = v.Adjusted
 		}
 		m.Matched++

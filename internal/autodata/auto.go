@@ -151,6 +151,8 @@ func BuildAutoPacket(provider Provider, cfg *config.Config, in BuildInput) (Buil
 	if err != nil {
 		return result, fmt.Errorf("auto-packet: load intraday candles for %s: %w", symbol, err)
 	}
+	daily = barsThrough(daily, now)
+	intraday = barsThrough(intraday, now)
 	regularIntraday := regularSessionCandles(intraday, result.Readiness.Clock.Now)
 	result.ReasonCodes = append(result.ReasonCodes, "UNDERLYING_SNAPSHOT_LOADED")
 
@@ -161,8 +163,8 @@ func BuildAutoPacket(provider Provider, cfg *config.Config, in BuildInput) (Buil
 	result.Packet.Underlying.MajorResistance = majorResistance(quote.Last, daily)
 	result.Packet.Underlying.RelativeVolume = relativeVolume(quote.Volume, quote.RelVolume, daily, intraday)
 	result.Packet.Underlying.PremarketDirection = premarketDirection(daily, intraday)
-	result.Packet.Underlying.SPYDirection = marketDirection(provider, "SPY")
-	result.Packet.Underlying.QQQDirection = marketDirection(provider, "QQQ")
+	result.Packet.Underlying.SPYDirection = marketDirection(provider, "SPY", now)
+	result.Packet.Underlying.QQQDirection = marketDirection(provider, "QQQ", now)
 
 	vwap := features.CalculateVWAP(regularIntraday)
 	if vwap.VWAP > 0 {
@@ -486,17 +488,14 @@ func evaluatePair(
 	expStr := exp.Format("2006-01-02")
 	longID := long.EffectiveID()
 	shortID := short.EffectiveID()
-	feed := long.QuoteFeed
-	if feed == "" {
-		feed = short.QuoteFeed
-	}
-	requestedFeed := long.RequestedFeed
-	if requestedFeed == "" {
-		requestedFeed = short.RequestedFeed
-	}
-	feedProvenance := long.QuoteFeedProvenance
-	if feedProvenance == "" {
-		feedProvenance = short.QuoteFeedProvenance
+	var reasons []string
+	feed, requestedFeed, feedProvenance := long.QuoteFeed, long.RequestedFeed, long.QuoteFeedProvenance
+	if feed != short.QuoteFeed || requestedFeed != short.RequestedFeed || feedProvenance != short.QuoteFeedProvenance || (requestedFeed != "" && feed != "" && !strings.EqualFold(requestedFeed, feed)) {
+		reasons = append(reasons, "INCONSISTENT_QUOTE_FEED")
+		if requestedFeed != short.RequestedFeed {
+			requestedFeed = ""
+		}
+		feed, feedProvenance = "", "UNVERIFIED"
 	}
 
 	cand := packet.OptionCandidate{
@@ -536,10 +535,10 @@ func evaluatePair(
 		Notes:                  "AUTO_PACKET",
 	}
 	if !long.QuoteTimestamp.IsZero() {
-		cand.LongQuoteTimestamp = long.QuoteTimestamp.Format(time.RFC3339)
+		cand.LongQuoteTimestamp = long.QuoteTimestamp.Format(time.RFC3339Nano)
 	}
 	if !short.QuoteTimestamp.IsZero() {
-		cand.ShortQuoteTimestamp = short.QuoteTimestamp.Format(time.RFC3339)
+		cand.ShortQuoteTimestamp = short.QuoteTimestamp.Format(time.RFC3339Nano)
 	}
 
 	ev := CandidateEvaluation{
@@ -557,7 +556,6 @@ func evaluatePair(
 		ShortStrikeMilli:    shortMilli,
 	}
 
-	var reasons []string
 	// 1. Standard 100-share deliverable check.
 	if ok, r := optionsdata.IsStandard100ShareContract(long, cfg.Filters.RequireStandardDeliverable); !ok {
 		reasons = append(reasons, r)
@@ -589,6 +587,9 @@ func evaluatePair(
 	if cfg.Filters.RequireQuoteSizes && (long.BidSize <= 0 || long.AskSize <= 0 || short.BidSize <= 0 || short.AskSize <= 0) {
 		reasons = append(reasons, "MISSING_QUOTE_SIZE")
 	}
+	if long.QuoteTimestamp.After(asOf) || short.QuoteTimestamp.After(asOf) {
+		reasons = append(reasons, "FUTURE_OPTION_QUOTE")
+	}
 	if !long.QuoteTimestamp.IsZero() && !short.QuoteTimestamp.IsZero() {
 		ageLong := asOf.Sub(long.QuoteTimestamp).Seconds()
 		ageShort := asOf.Sub(short.QuoteTimestamp).Seconds()
@@ -616,6 +617,9 @@ func evaluatePair(
 
 	// 5. Daily volume and open interest liquidity (never substitute latest trade size).
 	if in.StrictQuotes {
+		if !long.ValidLiquidityDates(asOf) || !short.ValidLiquidityDates(asOf) {
+			reasons = append(reasons, "INVALID_LIQUIDITY_DATE")
+		}
 		if !long.VolumeKnown || !short.VolumeKnown {
 			reasons = append(reasons, "MISSING_DAILY_VOLUME")
 		}
@@ -917,12 +921,23 @@ func premarketDirection(daily, intraday []marketdata.Candle) string {
 	return directionFromPrices(firstOpen, prevClose)
 }
 
-func marketDirection(provider Provider, symbol string) string {
+func barsThrough(bars []marketdata.Candle, cutoff time.Time) []marketdata.Candle {
+	out := make([]marketdata.Candle, 0, len(bars))
+	for _, bar := range bars {
+		if !bar.Time.IsZero() && !bar.Time.After(cutoff) {
+			out = append(out, bar)
+		}
+	}
+	return out
+}
+
+func marketDirection(provider Provider, symbol string, cutoff time.Time) string {
 	quote, err := provider.Quote(symbol)
-	if err != nil || quote == nil {
+	if err != nil || quote == nil || quote.Timestamp.IsZero() || quote.Timestamp.After(cutoff) {
 		return "UNKNOWN"
 	}
 	daily, err := provider.DailyCandles(symbol, 2)
+	daily = barsThrough(daily, cutoff)
 	if err != nil || len(daily) < 2 {
 		return "UNKNOWN"
 	}

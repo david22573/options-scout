@@ -98,6 +98,9 @@ func IsStandard100ShareContract(c Contract, requireExplicit bool) (bool, string)
 			return false, "NON_STANDARD_DELIVERABLE"
 		}
 		d := c.DeliverableDetails[0]
+		if sym := strings.TrimSpace(d.Symbol); sym != "" && c.Symbol != "" && !strings.EqualFold(sym, c.Symbol) {
+			return false, "NON_STANDARD_DELIVERABLE"
+		}
 		if !strings.EqualFold(strings.TrimSpace(d.Type), "equity") {
 			return false, "NON_STANDARD_DELIVERABLE"
 		}
@@ -163,10 +166,7 @@ func (c *Contract) BidAskSpreadPct() float64 {
 	if c.Bid <= 0 || c.Ask <= 0 || c.Ask < c.Bid {
 		return 1.0
 	}
-	mid := c.Mid
-	if mid <= 0 {
-		mid = (c.Bid + c.Ask) / 2
-	}
+	mid := (c.Bid + c.Ask) / 2
 	if mid <= 0 {
 		return 1.0
 	}
@@ -221,4 +221,19 @@ func abs(x int) int {
 type Provider interface {
 	// Chain returns the option chain for a symbol.
 	Chain(symbol string) (*Chain, error)
+}
+
+// ValidLiquidityDates checks supplied dates only. Missing dates cannot
+// establish historical availability, even when a snapshot has a value.
+func (c Contract) ValidLiquidityDates(at time.Time) bool {
+	day := at.In(ExchangeLocation()).Format(time.DateOnly)
+	if c.VolumeDate != "" && c.VolumeDate != day {
+		return false
+	}
+	if c.OpenInterestDate != "" {
+		if _, err := time.Parse(time.DateOnly, c.OpenInterestDate); err != nil || c.OpenInterestDate > day {
+			return false
+		}
+	}
+	return true
 }

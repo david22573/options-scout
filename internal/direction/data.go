@@ -7,6 +7,9 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"time"
+
+	"github.com/davidmiguel22573/options-scout/internal/marketcalendar"
 )
 
 // TargetSymbols is the pre-registered Phase C directional research universe.
@@ -77,7 +80,7 @@ func LoadArchive(path string) (Archive, error) {
 		if sym == "" {
 			continue
 		}
-		sort.Slice(bars, func(i, j int) bool { return bars[i].Timestamp < bars[j].Timestamp })
+		sort.Slice(bars, func(i, j int) bool { return barDate(bars[i].Timestamp) < barDate(bars[j].Timestamp) })
 		out[sym] = bars
 	}
 	for _, sym := range TargetSymbols {
@@ -106,6 +109,9 @@ func (a Archive) series(sym string) (*series, error) {
 	s := &series{Symbol: strings.ToUpper(sym), Bars: bars, Dates: make([]string, len(bars)), idx: make(map[string]int, len(bars))}
 	for i, b := range bars {
 		d := barDate(b.Timestamp)
+		if d == "" || (i > 0 && d <= s.Dates[i-1]) {
+			return nil, fmt.Errorf("invalid or non-increasing %s session at row %d", sym, i)
+		}
 		s.Dates[i] = d
 		s.idx[d] = i
 	}
@@ -114,10 +120,14 @@ func (a Archive) series(sym string) (*series, error) {
 
 func barDate(ts string) string {
 	ts = strings.TrimSpace(ts)
-	if len(ts) >= 10 {
-		return ts[:10]
+	if _, err := time.Parse(time.DateOnly, ts); err == nil {
+		return ts
 	}
-	return ts
+	t, err := time.Parse(time.RFC3339Nano, ts)
+	if err != nil {
+		return ""
+	}
+	return t.In(marketcalendar.ExchangeLocation()).Format(time.DateOnly)
 }
 
 // Sample is one point-in-time feature row with its forward label.
@@ -183,7 +193,9 @@ func BuildDataset(a Archive, horizon int) (*Dataset, error) {
 		for i := 60; i < len(s.Bars)-horizon; i++ {
 			d := s.Dates[i]
 			si, ok := spy.idx[d]
-			if !ok || si < 200 {
+			// Purges use SPY session indices. Never substitute a later bar
+			// when a symbol is missing a session in the forward window.
+			if !ok || si < 200 || si+horizon >= len(spy.Dates) || s.Dates[i+horizon] != spy.Dates[si+horizon] {
 				continue
 			}
 			if !inh.ready[i] {
@@ -267,7 +279,7 @@ func computeIndicators(s *series) indicators {
 	out := indicators{ready: make([]bool, n), vol20: make([]float64, n), rsi14: make([]float64, n), sma200: make([]float64, n)}
 	for i := range s.Bars {
 		if i >= 20 {
-			out.vol20[i] = stdevReturns(s.Bars, i-20, i+1)
+			out.vol20[i] = stdevReturns(s.Bars, i-19, i+1)
 		}
 		if i >= 14 {
 			out.rsi14[i] = rsiSimple(s.Bars, i-14, i+1)

@@ -610,10 +610,10 @@ func evaluateHorizon(ds *Dataset, opts Options) (HorizonReport, error) {
 	}
 	var dev, holdTest []Sample
 	for _, s := range ds.Samples {
-		if s.DateIdx < holdoutIdx {
+		if s.DateIdx+ds.Horizon < holdoutIdx {
 			hr.DevelopmentSamples++
 			dev = append(dev, s)
-		} else {
+		} else if s.DateIdx >= holdoutIdx {
 			hr.HoldoutSamples++
 			holdTest = append(holdTest, s)
 		}

@@ -156,7 +156,7 @@ func RunPurgedWalkForward(observations []TradeObservation, cfg EvalConfig) Evalu
 	var validOut []EvaluatedOutcome
 	dateSet := make(map[string]struct{})
 	for _, obs := range sorted {
-		if obs.Synthetic {
+		if obs.Synthetic || (obs.ExitQuotes != nil && obs.ExitQuotes.Synthetic) {
 			rep.SyntheticObservations++
 		}
 		out := EvaluateExit(obs, cfg.ExitRule, SlippageStress{Label: "baseline", FeeMultiplier: 1.0})
@@ -205,7 +205,7 @@ func RunPurgedWalkForward(observations []TradeObservation, cfg EvalConfig) Evalu
 	var devObs []TradeObservation
 	var devOut []EvaluatedOutcome
 	for i := range validObs {
-		if validObs[i].EntryDate < holdoutStartDate {
+		if validObs[i].ExitDate < holdoutStartDate {
 			devObs = append(devObs, validObs[i])
 			devOut = append(devOut, validOut[i])
 		}

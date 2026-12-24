@@ -36,3 +36,10 @@ func TestStandardDeliverableDetails(t *testing.T) {
 		t.Fatalf("known-empty deliverables should be rejected")
 	}
 }
+
+func TestSpreadUsesCurrentSides(t *testing.T) {
+	c := Contract{Bid: .2, Ask: .3, Mid: 1}
+	if c.BidAskSpreadPct() < .39 {
+		t.Fatal("stale midpoint understated current spread")
+	}
+}

@@ -80,6 +80,10 @@ func bucket(s marketcalendar.Session, now time.Time, interval time.Duration) (ti
 	return slot, next
 }
 
+func observationKey(source, stock, feed, symbol string, slot time.Time) string {
+	return fmt.Sprintf("v1-%s-%s-%s-%s-%d", source, stock, feed, symbol, slot.Unix())
+}
+
 func Run(ctx context.Context, o Options) (Summary, error) {
 	out := Summary{Decision: "WAIT", DryRun: o.DryRun}
 	if err := o.validate(); err != nil {
@@ -116,7 +120,7 @@ func Run(ctx context.Context, o Options) (Summary, error) {
 			if !o.Now().Before(next) {
 				break
 			}
-			key := fmt.Sprintf("v1-%s-%s-%s-%s-%d", o.Source.Name(), o.StockFeed, o.OptionsFeed, symbol, slot.Unix())
+			key := observationKey(o.Source.Name(), o.StockFeed, o.OptionsFeed, symbol, slot)
 			if o.DryRun {
 				out.Planned = append(out.Planned, key)
 				if len(out.Planned) >= o.MaxObservations {

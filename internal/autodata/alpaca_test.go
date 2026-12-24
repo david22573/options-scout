@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -208,6 +209,16 @@ func TestQuoteQualityGatesRejectStaleSkewedIndicativeAndMissingFields(t *testing
 		mutate     func(l, s *optionsdata.Contract)
 		wantReason string
 	}{
+		{"future quote", func(l, s *optionsdata.Contract) { s.QuoteTimestamp = now.Add(time.Nanosecond) }, "FUTURE_OPTION_QUOTE"},
+		{"future OI", func(l, s *optionsdata.Contract) { s.OpenInterestDate = "2026-07-07" }, "INVALID_LIQUIDITY_DATE"},
+		{"partial feed", func(l, s *optionsdata.Contract) {
+			l.QuoteFeedProvenance = "RETURNED"
+			s.QuoteFeed = ""
+			s.QuoteFeedProvenance = "UNVERIFIED"
+		}, "INCONSISTENT_QUOTE_FEED"},
+		{"foreign deliverable", func(l, s *optionsdata.Contract) {
+			l.DeliverableDetails = []optionsdata.Deliverable{{Type: "equity", Symbol: "XYZ", Amount: "100"}}
+		}, "NON_STANDARD_DELIVERABLE"},
 		{"stale quote", func(l, s *optionsdata.Contract) { l.QuoteTimestamp = now.Add(-10 * time.Minute) }, "STALE_OPTION_QUOTE"},
 		{"unsynchronized legs", func(l, s *optionsdata.Contract) { s.QuoteTimestamp = now.Add(-120 * time.Second) }, "UNSYNCHRONIZED_LEG_QUOTES"},
 		{"indicative quote", func(l, s *optionsdata.Contract) { l.Indicative = true }, "INDICATIVE_QUOTE"},
@@ -223,6 +234,9 @@ func TestQuoteQualityGatesRejectStaleSkewedIndicativeAndMissingFields(t *testing
 			ev := evaluatePair("PFE", l, s, 25000, 24500, false, exp, 11, 25.40, 1500, nil,
 				risk.CostSchedule{Known: true, CommissionPerLeg: 0.50, RegulatoryFeePerLeg: 0.04},
 				BuildInput{StrictQuotes: true}, cfg, now, "alpaca")
+			if tc.name == "partial feed" && (ev.QuoteFeed != "" || ev.QuoteFeedProvenance != "UNVERIFIED") {
+				t.Error("upgraded feed")
+			}
 			if ev.Passed {
 				t.Fatalf("expected pair to fail with %s, but it passed", tc.wantReason)
 			}
@@ -402,5 +416,35 @@ func TestEnumerationDoesNotHideValidAlternativeOrCheaperThirdTrade(t *testing.T)
 	}
 	if len(resTop2.Packet.OptionCandidates) != 2 {
 		t.Fatalf("expected TopN=2 applied last to yield 2 candidates, got %d", len(resTop2.Packet.OptionCandidates))
+	}
+}
+
+func TestPriceCannotBorrowFreshTimestamp(t *testing.T) {
+	now := time.Date(2026, 7, 6, 14, 30, 0, 0, time.UTC)
+	if freshnessFromTimestamp(now.Add(time.Nanosecond), now) == FreshnessFresh {
+		t.Error("future stock marked fresh")
+	}
+	if classifySession(now, &ClockInfo{Timestamp: now, IsOpen: false}) == SessionRegular {
+		t.Error("closed provider clock overridden")
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "stocks") {
+			w.Write([]byte(`{"latestTrade":{"p":20},"latestQuote":{"t":"2026-07-06T14:30:00Z"}}`))
+			return
+		}
+		w.Write([]byte(`{"snapshots":{"PFE260717P00025000":{"bid_price":0.2,"latestQuote":{"ap":0.21,"t":"2026-07-06T14:30:00Z","feed":"opra"}},"PFE260717P00025500":{},"bad":{}}}`))
+	}))
+	defer srv.Close()
+	p := NewAlpacaProviderWithOptions(config.DataConfig{OptionsFeed: "opra"}, AlpacaOptions{DataBaseURL: srv.URL, NowFn: func() time.Time { return now }})
+	q, err := p.Quote("PFE")
+	if err != nil || !q.Timestamp.IsZero() {
+		t.Error(q, err)
+	}
+	_, ch, err := p.Observe(t.Context(), "PFE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ch.Entitlement == "VERIFIED" || !ch.Partial || ch.Contracts[0].Bid != 0 {
+		t.Error("missing marker, malformed series or missing side hidden", ch)
 	}
 }

@@ -95,8 +95,12 @@ func ParseChainJSON(data []byte, asOf time.Time) (*Chain, error) {
 		return nil, fmt.Errorf("chain json: parse: %w", err)
 	}
 
-	if asOf.IsZero() && raw.AsOf != "" {
-		if parsed, err := time.Parse(time.RFC3339Nano, raw.AsOf); err == nil {
+	if raw.AsOf != "" {
+		parsed, err := time.Parse(time.RFC3339Nano, raw.AsOf)
+		if err != nil || (!asOf.IsZero() && parsed.After(asOf)) {
+			return nil, fmt.Errorf("chain json: invalid or future as_of %q", raw.AsOf)
+		}
+		if asOf.IsZero() {
 			asOf = parsed
 		}
 	}

@@ -37,6 +37,7 @@ type Record struct {
 	Key         string                         `json:"key"`
 	Decision    string                         `json:"decision"`
 	Source      string                         `json:"source"`
+	OptionsFeed string                         `json:"options_feed,omitempty"`
 	StockFeed   string                         `json:"stock_feed"`
 	Class       string                         `json:"class"`
 	Slot        time.Time                      `json:"slot"`
@@ -82,7 +83,7 @@ func exitTime(s marketcalendar.Session) time.Time { return s.Close.Add(-30 * tim
 
 func (o Options) record(key string, slot, at time.Time, s marketcalendar.Session, q *marketdata.Quote, ch *optionsdata.Chain) (Record, error) {
 	source := o.Source.Name()
-	r := Record{Version: 1, Key: key, Decision: "WAIT", Source: source, StockFeed: o.StockFeed, Class: classify(source, ch),
+	r := Record{Version: 1, Key: key, Decision: "WAIT", Source: source, StockFeed: o.StockFeed, OptionsFeed: o.OptionsFeed, Class: classify(source, ch),
 		Slot: slot, Observed: at, Underlying: q, Chain: ch,
 		AgeSeconds: map[string]*float64{}, ExitTargets: map[string]time.Time{}}
 	if r.Class != "verified-opra" {
@@ -91,7 +92,10 @@ func (o Options) record(key string, slot, at time.Time, s marketcalendar.Session
 	if ch.Partial {
 		r.Reasons = append(r.Reasons, "PARTIAL_CHAIN")
 	}
-	if q.Last <= 0 || q.Timestamp.IsZero() || q.Timestamp.After(at) {
+	if q.Timestamp.After(at) || ch.AsOf.After(at) {
+		return Record{}, fmt.Errorf("future snapshot for %s", ch.Symbol)
+	}
+	if q.Last <= 0 || q.Timestamp.IsZero() {
 		r.Reasons = append(r.Reasons, "INVALID_UNDERLYING")
 	}
 	// Calendar sessions are sorted and validated before collection. Only assign
@@ -110,7 +114,11 @@ func (o Options) record(key string, slot, at time.Time, s marketcalendar.Session
 		r.Reasons = append(r.Reasons, "NO_NEXT_SESSION_IN_CACHE")
 	}
 	missingTarget := false
+	day := at.In(optionsdata.ExchangeLocation()).Format(time.DateOnly)
 	for _, c := range ch.Contracts {
+		if c.VolumeDate > day || c.OpenInterestDate > day || c.LastTradeTimestamp.After(at) {
+			return Record{}, fmt.Errorf("invalid observation dates for %s", c.ContractID)
+		}
 		id := strings.TrimSpace(c.ContractID)
 		if id == "" {
 			return Record{}, fmt.Errorf("missing contract ID for %s", ch.Symbol)

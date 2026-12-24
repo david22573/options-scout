@@ -98,3 +98,15 @@ func TestAlpacaCalendarFetchCacheAndDeterministicReplay(t *testing.T) {
 		t.Fatal("holiday absent from calendar must replay as non-trading day")
 	}
 }
+
+func TestInvalidSessionClocks(t *testing.T) {
+	for _, raw := range []string{
+		`[{"date":"2026-07-06","open":"09:30","close":"15:75"}]`,
+		`[{"date":"2026-07-06","open":"09:30","close":"2026-07-07T20:00:00Z"}]`,
+		`[{"date":"2026-07-06","open":"09:30","close":"16:00"},{"date":"2026-07-06","open":"09:30","close":"13:00"}]`,
+	} {
+		if _, err := ParseAlpacaCalendarJSON([]byte(raw), time.Time{}, "test"); err == nil {
+			t.Error(raw)
+		}
+	}
+}

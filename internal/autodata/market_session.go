@@ -158,6 +158,9 @@ func classifySession(now time.Time, info *ClockInfo) MarketSession {
 	case minutes >= 4*60 && minutes < 9*60+30:
 		return SessionPremarket
 	case minutes >= 9*60+30 && minutes < closeMinutes:
+		if info != nil && !info.IsOpen {
+			return SessionClosed
+		}
 		return SessionRegular
 	case minutes >= closeMinutes && minutes < 20*60:
 		return SessionAfterHours
@@ -167,7 +170,7 @@ func classifySession(now time.Time, info *ClockInfo) MarketSession {
 }
 
 func freshnessFromTimestamp(ts, now time.Time) DataFreshnessStatus {
-	if ts.IsZero() {
+	if ts.IsZero() || ts.After(now) {
 		return FreshnessIncomplete
 	}
 	if now.Sub(ts) > 20*time.Minute {

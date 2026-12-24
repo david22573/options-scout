@@ -222,3 +222,21 @@ func goodMockProvider() mockProvider {
 		},
 	}
 }
+
+func TestPacketIgnoresFutureBarsAndBenchmark(t *testing.T) {
+	p := goodMockProvider()
+	now := p.quotes["QQQ"].Timestamp
+	future := marketdata.Candle{Time: now.Add(time.Minute), High: 9999, Low: 1, Close: 9000, Volume: 1e10}
+	p.daily["QQQ"] = append(p.daily["QQQ"], future)
+	p.intraday["QQQ"] = append(p.intraday["QQQ"], future)
+	p.quotes["SPY"].Timestamp = future.Time
+	p.daily["SPY"] = p.daily["QQQ"]
+	got, err := BuildAutoPacket(p, config.Default(), BuildInput{Symbol: "QQQ", AsOf: now, MaxRisk: 50, DTEMin: 1, DTEMax: 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := got.Packet.Underlying
+	if u.DayHigh == 9999 || u.DayLow == 1 || u.MajorResistance == 9999 || u.SPYDirection != "UNKNOWN" {
+		t.Fatal(u)
+	}
+}

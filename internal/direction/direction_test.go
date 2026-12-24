@@ -215,3 +215,58 @@ func TestEvaluateSyntheticWalkForwardAndHoldout(t *testing.T) {
 		}
 	}
 }
+
+func TestMasterSessionAlignment(t *testing.T) {
+	a := makeSyntheticArchive(240, 42)
+	// A gap would push the third following bar into the first test session.
+	a["F"] = append(a["F"][:211], a["F"][212:]...)
+	ds, err := BuildDataset(a, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range ds.Samples {
+		if s.Symbol == "F" && s.DateIdx == 210 {
+			t.Error("shifted label crosses purge boundary")
+		}
+	}
+	a["F"][210].Timestamp = a["F"][209].Timestamp
+	if _, err := BuildDataset(a, 3); err == nil {
+		t.Error("duplicate session accepted")
+	}
+	if barDate("2026-07-07T00:30:00Z") != "2026-07-06" {
+		t.Error("wrong exchange date")
+	}
+}
+
+func TestVol20ExactlyTwentyReturns(t *testing.T) {
+	bars := make([]Bar, 22)
+	for i := range bars {
+		bars[i].Close = 100
+	}
+	bars[0].Close = 1
+	if v := computeIndicators(&series{Bars: bars}).vol20[21]; v != 0 {
+		t.Fatalf("included return before window: %g", v)
+	}
+}
+
+func TestDevelopmentEndpoints(t *testing.T) {
+	ds, err := BuildDataset(makeSyntheticArchive(320, 5), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := DefaultOptions()
+	opts.MinTrainSessions = 205
+	hr, err := evaluateHorizon(ds, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := 0
+	for _, s := range ds.Samples {
+		if s.DateIdx+ds.Horizon < hr.HoldoutStartIndex {
+			want++
+		}
+	}
+	if hr.DevelopmentSamples != want {
+		t.Errorf("development includes %d labels touching holdout", hr.DevelopmentSamples-want)
+	}
+}

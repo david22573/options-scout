@@ -73,7 +73,8 @@ func TestPurgedWalkForwardExcludesOverlappingLabelsAndBlocksSynthetic(t *testing
 	for i := 0; i < 40; i++ {
 		entry := base.AddDate(0, 0, i*2)
 		// Deliberately long holding window (10 days) so overlapping labels MUST be purged at fold boundaries.
-		exit := entry.AddDate(0, 0, 10)
+		expiry := entry.AddDate(0, 0, 11)
+		exit := TargetExitTimestamp(expiry, DefaultFixedExitRule())
 		exitCredit := 0.16
 		if i%4 == 0 {
 			exitCredit = 0.08 // partial loss
@@ -86,7 +87,7 @@ func TestPurgedWalkForwardExcludesOverlappingLabelsAndBlocksSynthetic(t *testing
 			Symbol:            "PFE",
 			EntryDate:         entry.Format("2006-01-02"),
 			ExitDate:          exit.Format("2006-01-02"),
-			Expiration:        exit.AddDate(0, 0, 1).Format("2006-01-02"),
+			Expiration:        expiry.Format("2006-01-02"),
 			LongContractID:    "L",
 			ShortContractID:   "S",
 			LongStrike:        25.00,
@@ -102,11 +103,12 @@ func TestPurgedWalkForwardExcludesOverlappingLabelsAndBlocksSynthetic(t *testing
 				ATR14Pct:          0.02,
 			},
 			ExitQuotes: &replay.ExitQuoteSnapshot{
-				Symbol:   "PFE",
-				ExitRule: DefaultFixedExitRule().Name,
+				Symbol:     "PFE",
+				ExitRule:   DefaultFixedExitRule().Name,
+				CapturedAt: exit,
 				Quotes: map[string]replay.ExitContractQuote{
-					"L": {ContractID: "L", Bid: exitCredit + 0.10, Ask: exitCredit + 0.12},
-					"S": {ContractID: "S", Bid: 0.08, Ask: 0.10},
+					"L": {ContractID: "L", QuoteTimestamp: exit, QuoteFeed: "opra", Bid: exitCredit + 0.10, Ask: exitCredit + 0.12},
+					"S": {ContractID: "S", QuoteTimestamp: exit, QuoteFeed: "opra", Bid: 0.08, Ask: 0.10},
 				},
 			},
 		})
@@ -124,6 +126,14 @@ func TestPurgedWalkForwardExcludesOverlappingLabelsAndBlocksSynthetic(t *testing
 	}
 	if rep.Metrics.BrierScoreBaseline == nil || rep.Metrics.BrierScoreConditional == nil {
 		t.Fatal("expected computed Brier scores on evaluated archive")
+	}
+	// Changing a development return which matures inside the holdout
+	// must not affect scores or training.
+	before := *rep.Metrics.AverageNetPnLUSD
+	obs[31].ExitQuotes.Quotes["L"] = replay.ExitContractQuote{ContractID: "L", QuoteTimestamp: obs[31].ExitQuotes.CapturedAt, QuoteFeed: "opra", Bid: .5, Ask: .51}
+	after := RunPurgedWalkForward(obs, DefaultEvalConfig())
+	if *after.Metrics.AverageNetPnLUSD != before {
+		t.Error("scored overlapping development label")
 	}
 	if len(rep.StressSensitivity) == 0 {
 		t.Fatal("expected stress sensitivity scenarios")
@@ -164,13 +174,14 @@ func TestStressSensitivityDisqualifiesMarginalStrategy(t *testing.T) {
 	base := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
 	for i := 0; i < 40; i++ {
 		entry := base.AddDate(0, 0, i*3)
-		exit := entry.AddDate(0, 0, 2)
+		expiry := entry.AddDate(0, 0, 5)
+		exit := TargetExitTimestamp(expiry, DefaultFixedExitRule())
 		obs = append(obs, TradeObservation{
 			ObservationID:     time.Duration(i).String(),
 			Symbol:            "PFE",
 			EntryDate:         entry.Format("2006-01-02"),
 			ExitDate:          exit.Format("2006-01-02"),
-			Expiration:        exit.AddDate(0, 0, 1).Format("2006-01-02"),
+			Expiration:        expiry.Format("2006-01-02"),
 			LongContractID:    "L",
 			ShortContractID:   "S",
 			LongStrike:        25.00,
@@ -182,12 +193,13 @@ func TestStressSensitivityDisqualifiesMarginalStrategy(t *testing.T) {
 			Synthetic:         false,
 			Features:          PointInTimeFeatures{PriceVsSMA20: float64(i%3) * 0.01},
 			ExitQuotes: &replay.ExitQuoteSnapshot{
-				Symbol:   "PFE",
-				ExitRule: DefaultFixedExitRule().Name,
+				Symbol:     "PFE",
+				ExitRule:   DefaultFixedExitRule().Name,
+				CapturedAt: exit,
 				Quotes: map[string]replay.ExitContractQuote{
 					// Exit credit = 0.26 - 0.10 = 0.16; gross = +$4.00; net = +$1.84 (> 0 baseline, < 0 with +$0.02/leg slip!).
-					"L": {ContractID: "L", Bid: 0.26, Ask: 0.28},
-					"S": {ContractID: "S", Bid: 0.08, Ask: 0.10},
+					"L": {ContractID: "L", QuoteTimestamp: exit, QuoteFeed: "opra", Bid: 0.26, Ask: 0.28},
+					"S": {ContractID: "S", QuoteTimestamp: exit, QuoteFeed: "opra", Bid: 0.08, Ask: 0.10},
 				},
 			},
 		})
@@ -244,5 +256,43 @@ func TestNewsAnnotationsCannotOverrideHardGates(t *testing.T) {
 	out := EvaluateExit(obs, DefaultFixedExitRule(), SlippageStress{FeeMultiplier: 1.0})
 	if out.HasActualExitQuote || out.ExitStatus != "MISSING_HISTORICAL_EXIT_QUOTE" {
 		t.Fatalf("bullish news must never override missing exit quote: %+v", out)
+	}
+}
+
+func TestFixedExitIntegrityAndFourLegCosts(t *testing.T) {
+	at := time.Date(2026, 7, 16, 19, 30, 0, 0, time.UTC)
+	rule := DefaultFixedExitRule()
+	stress := SlippageStress{ExtraSlippagePerLeg: .01}
+	q := replay.ExitContractQuote{ContractID: "L", Bid: .2, Ask: .22, QuoteFeed: "opra", QuoteTimestamp: at}
+	obs := TradeObservation{Symbol: "PFE", EntryDate: "2026-07-06", Expiration: "2026-07-17", ExitDate: "2026-07-16", LongContractID: "L", ShortContractID: "S", ConservativeEntry: .12, EntryFeesUSD: 1.08, ExitFeesUSD: 1.08,
+		ExitQuotes: &replay.ExitQuoteSnapshot{Symbol: "PFE", CapturedAt: at, ExitRule: rule.Name, Quotes: map[string]replay.ExitContractQuote{
+			"L": q, "S": {ContractID: "S", Bid: .10, Ask: .11, QuoteFeed: "opra", QuoteTimestamp: at},
+		}}}
+	if got := EvaluateExit(obs, rule, stress); !got.HasActualExitQuote || got.AllInRiskUSD != 18.16 || *got.NetPnLUSD != -9.16 {
+		t.Error(got)
+	}
+	for _, mutate := range []func(*replay.ExitContractQuote){
+		func(l *replay.ExitContractQuote) { l.QuoteTimestamp = at.Add(time.Nanosecond) },
+		func(l *replay.ExitContractQuote) { l.QuoteTimestamp = at.Add(-2 * time.Minute) },
+		func(l *replay.ExitContractQuote) { l.QuoteFeed = "indicative" },
+		func(l *replay.ExitContractQuote) { l.QuoteFeed = "" },
+		func(l *replay.ExitContractQuote) { l.ContractID = "other" },
+		func(l *replay.ExitContractQuote) { l.Ask = .19 },
+	} {
+		l := q
+		mutate(&l)
+		obs.ExitQuotes.Quotes["L"] = l
+		if got := EvaluateExit(obs, rule, stress); got.NetPnLUSD != nil || got.HasActualExitQuote {
+			t.Errorf("accepted %+v", l)
+		}
+	}
+	obs.ExitQuotes.Quotes["L"] = q
+	obs.ExitQuotes.Synthetic = true
+	if rep := RunPurgedWalkForward([]TradeObservation{obs}, DefaultEvalConfig()); rep.SyntheticObservations != 1 {
+		t.Error("ignored synthetic exit")
+	}
+	obs.ExitDate = "2026-07-15"
+	if got := EvaluateExit(obs, rule, stress); got.HasActualExitQuote {
+		t.Error("wrong exit date")
 	}
 }

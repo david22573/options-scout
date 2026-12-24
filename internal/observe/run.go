@@ -85,6 +85,11 @@ func observationKey(source, stock, feed, symbol string, slot time.Time) string {
 }
 
 func Run(ctx context.Context, o Options) (Summary, error) {
+	return run(ctx, o, time.After)
+}
+
+// The offline rehearsal advances only the cadence timer. Real context deadlines still apply.
+func run(ctx context.Context, o Options, after func(time.Duration) <-chan time.Time) (Summary, error) {
 	out := Summary{Decision: "WAIT", DryRun: o.DryRun}
 	if err := o.validate(); err != nil {
 		return out, err
@@ -201,7 +206,7 @@ func Run(ctx context.Context, o Options) (Summary, error) {
 		select {
 		case <-ctx.Done():
 			return out, ctx.Err()
-		case <-time.After(wait):
+		case <-after(wait):
 		}
 	}
 }

@@ -32,14 +32,14 @@ func openArchive(path string) (*archive, error) {
 		return nil, err
 	}
 	a := &archive{dir: dir, keys: map[string]bool{}}
-	if err := a.index(); err != nil {
+	if err := a.index(nil); err != nil {
 		dir.Close()
 		return nil, err
 	}
 	return a, nil
 }
 
-func (a *archive) index() error {
+func (a *archive) index(visit func(Record, int64) error) error {
 	if err := syscall.Flock(int(a.dir.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return fmt.Errorf("lock observation directory: %w", err)
 	}
@@ -56,14 +56,20 @@ func (a *archive) index() error {
 		}
 		a.used += reserved(f.Size())
 		if strings.HasSuffix(f.Name(), ".jsonl.gz") {
-			key, err := checkpoint(filepath.Join(a.dir.Name(), f.Name()))
+			record, err := checkpoint(filepath.Join(a.dir.Name(), f.Name()))
 			if err != nil {
 				return fmt.Errorf("invalid checkpoint %s: %w", f.Name(), err)
 			}
+			key := record.Key
 			if a.keys[key] {
 				return fmt.Errorf("duplicate checkpoint %s", key)
 			}
 			a.keys[key] = true
+			if visit != nil {
+				if err := visit(*record, f.Size()); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil
@@ -71,29 +77,29 @@ func (a *archive) index() error {
 
 // Decode through EOF to verify the gzip trailer and reject a second record.
 // A damaged checkpoint must neither suppress a retry nor be overwritten.
-func checkpoint(path string) (string, error) {
+func checkpoint(path string) (*Record, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer f.Close()
 	z, err := gzip.NewReader(f)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer z.Close()
 	limited := &io.LimitedReader{R: z, N: PilotBytes + 1}
 	dec := json.NewDecoder(limited)
 	var r Record
 	if err := dec.Decode(&r); err != nil {
-		return "", err
+		return nil, err
 	}
 	if err := dec.Decode(new(json.RawMessage)); err != io.EOF || limited.N == 0 {
-		return "", fmt.Errorf("expected one intact record")
+		return nil, fmt.Errorf("expected one intact record")
 	}
 	if r.Version != 1 || r.Decision != "WAIT" || r.Chain == nil || r.Underlying == nil || r.Underlying.Symbol != r.Chain.Symbol ||
 		len(r.Chain.Contracts) == 0 || r.Slot.IsZero() || r.Observed.Before(r.Slot) || r.Class != classify(r.Source, r.Chain) {
-		return "", fmt.Errorf("inconsistent record")
+		return nil, fmt.Errorf("inconsistent record")
 	}
 	feed := r.OptionsFeed
 	if feed == "" {
@@ -104,12 +110,12 @@ func checkpoint(path string) (string, error) {
 		}
 	}
 	if r.Source != "replay" && feed != r.Chain.RequestedFeed {
-		return "", fmt.Errorf("feed mismatch")
+		return nil, fmt.Errorf("feed mismatch")
 	}
 	if r.Key != observationKey(r.Source, r.StockFeed, feed, r.Chain.Symbol, r.Slot) || filepath.Base(path) != r.Class+"_"+r.Key+".jsonl.gz" {
-		return "", fmt.Errorf("identity mismatch")
+		return nil, fmt.Errorf("identity mismatch")
 	}
-	return r.Key, nil
+	return &r, nil
 }
 
 // Reserve at least one 4 KiB block per nonempty file.

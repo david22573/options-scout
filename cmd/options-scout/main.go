@@ -1118,12 +1118,13 @@ func redactedStatus(v string) string {
 
 func envCheckOutput(cfg *config.Config) string {
 	return fmt.Sprintf(
-		"MARKETDATA_PROVIDER: %s\nALPACA_API_KEY_ID: %s\nALPACA_API_SECRET_KEY: %s\nALPACA_FEED: %s\nOPTIONS_FEED: %s\n",
+		"MARKETDATA_PROVIDER: %s\nALPACA_API_KEY_ID: %s\nALPACA_API_SECRET_KEY: %s\nALPACA_STOCK_FEED: %s\nALPACA_OPTIONS_FEED: %s\nALPACA_SIP_DELAY_MINUTES: %d\n",
 		cfg.Data.Provider,
 		redactedStatus(cfg.Data.AlpacaAPIKey),
 		redactedStatus(cfg.Data.AlpacaAPISecret),
 		cfg.Data.AlpacaFeed,
 		cfg.Data.OptionsFeed,
+		cfg.Data.SIPDelayMinutes,
 	)
 }
 

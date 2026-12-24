@@ -5,8 +5,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
+	"strings"
 
 	"gopkg.in/yaml.v3"
+)
+
+const (
+	DefaultAlpacaStockFeed   = "iex"
+	DefaultAlpacaOptionsFeed = "indicative"
+	DefaultSIPDelayMinutes   = 16
 )
 
 // Config is the root configuration struct.
@@ -82,6 +90,8 @@ type DataConfig struct {
 	AlpacaAPISecret string `yaml:"alpaca_api_secret" json:"alpaca_api_secret,omitempty"`
 	AlpacaFeed      string `yaml:"alpaca_feed" json:"alpaca_feed,omitempty"`
 	OptionsFeed     string `yaml:"options_feed" json:"options_feed,omitempty"`
+	SIPDelayMinutes int    `yaml:"sip_delay_minutes,omitempty" json:"sip_delay_minutes,omitempty"`
+	SIPDelaySet     bool   `yaml:"-" json:"-"`
 }
 
 // Load reads a YAML config file and returns a Config.
@@ -116,11 +126,32 @@ func Load(path string) (*Config, error) {
 	if v := os.Getenv("ALPACA_API_SECRET_KEY"); v != "" {
 		cfg.Data.AlpacaAPISecret = v
 	}
-	if v := os.Getenv("ALPACA_FEED"); v != "" {
+	// Feed precedence: new env vars > legacy env vars > YAML > free-tier defaults.
+	if v := strings.TrimSpace(os.Getenv("ALPACA_STOCK_FEED")); v != "" {
 		cfg.Data.AlpacaFeed = v
+	} else if v := strings.TrimSpace(os.Getenv("ALPACA_FEED")); v != "" {
+		cfg.Data.AlpacaFeed = v
+	} else if strings.TrimSpace(cfg.Data.AlpacaFeed) == "" {
+		cfg.Data.AlpacaFeed = DefaultAlpacaStockFeed
 	}
-	if v := os.Getenv("OPTIONS_FEED"); v != "" {
+
+	if v := strings.TrimSpace(os.Getenv("ALPACA_OPTIONS_FEED")); v != "" {
 		cfg.Data.OptionsFeed = v
+	} else if v := strings.TrimSpace(os.Getenv("OPTIONS_FEED")); v != "" {
+		cfg.Data.OptionsFeed = v
+	} else if strings.TrimSpace(cfg.Data.OptionsFeed) == "" {
+		cfg.Data.OptionsFeed = DefaultAlpacaOptionsFeed
+	}
+
+	if v := strings.TrimSpace(os.Getenv("ALPACA_SIP_DELAY_MINUTES")); v != "" {
+		parsed, err := strconv.Atoi(v)
+		if err != nil || parsed < 0 {
+			return nil, fmt.Errorf("config: invalid ALPACA_SIP_DELAY_MINUTES %q", v)
+		}
+		cfg.Data.SIPDelayMinutes = parsed
+		cfg.Data.SIPDelaySet = true
+	} else if cfg.Data.SIPDelayMinutes == 0 {
+		cfg.Data.SIPDelayMinutes = DefaultSIPDelayMinutes
 	}
 
 	if err := validate(&cfg); err != nil {
@@ -158,9 +189,10 @@ func Default() *Config {
 			StopLossMaxPct:   0.40,
 		},
 		Data: DataConfig{
-			Provider:    "manual",
-			AlpacaFeed:  "iex",
-			OptionsFeed: "opra",
+			Provider:        "manual",
+			AlpacaFeed:      DefaultAlpacaStockFeed,
+			OptionsFeed:     DefaultAlpacaOptionsFeed,
+			SIPDelayMinutes: DefaultSIPDelayMinutes,
 		},
 	}
 }
@@ -175,13 +207,14 @@ func (cfg Config) String() string {
 
 func (d DataConfig) String() string {
 	return fmt.Sprintf(
-		"provider=%s polygon_api_key=%s alpaca_api_key=%s alpaca_api_secret=%s alpaca_feed=%s options_feed=%s",
+		"provider=%s polygon_api_key=%s alpaca_api_key=%s alpaca_api_secret=%s alpaca_feed=%s options_feed=%s sip_delay_minutes=%d",
 		d.Provider,
 		maskSecret(d.PolygonAPIKey),
 		maskSecret(d.AlpacaAPIKey),
 		maskSecret(d.AlpacaAPISecret),
 		d.AlpacaFeed,
 		d.OptionsFeed,
+		d.SIPDelayMinutes,
 	)
 }
 
@@ -193,6 +226,7 @@ func (d DataConfig) MarshalJSON() ([]byte, error) {
 		AlpacaAPISecret string `json:"alpaca_api_secret,omitempty"`
 		AlpacaFeed      string `json:"alpaca_feed,omitempty"`
 		OptionsFeed     string `json:"options_feed,omitempty"`
+		SIPDelayMinutes int    `json:"sip_delay_minutes,omitempty"`
 	}
 	return json.Marshal(redactedDataConfig{
 		Provider:        d.Provider,
@@ -201,6 +235,7 @@ func (d DataConfig) MarshalJSON() ([]byte, error) {
 		AlpacaAPISecret: maskSecret(d.AlpacaAPISecret),
 		AlpacaFeed:      d.AlpacaFeed,
 		OptionsFeed:     d.OptionsFeed,
+		SIPDelayMinutes: d.SIPDelayMinutes,
 	})
 }
 
@@ -229,6 +264,9 @@ func validate(cfg *Config) error {
 			cfg.Fees.EntrySlippagePerLeg < 0 || cfg.Fees.ExitSlippagePerLeg < 0 {
 			return fmt.Errorf("config: fee and slippage values must be >= 0")
 		}
+	}
+	if cfg.Data.SIPDelayMinutes < 0 {
+		return fmt.Errorf("config: sip_delay_minutes must be >= 0")
 	}
 	return nil
 }

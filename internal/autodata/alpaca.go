@@ -19,6 +19,14 @@ import (
 const (
 	alpacaBaseURL        = "https://data.alpaca.markets"
 	alpacaTradingBaseURL = "https://paper-api.alpaca.markets"
+	alpacaStreamBaseURL  = "wss://stream.data.alpaca.markets"
+
+	// Basic (free) tier market data limits.
+	BasicHistoricalRESTReqPerMin = 200
+	BasicMaxActiveWebSockets     = 1
+	BasicMaxStockStreamSymbols   = 30
+	BasicMaxOptionSubscriptions  = 200
+	AlpacaOptionsMsgpackMIME     = "application/msgpack"
 )
 
 // AlpacaOptions configures endpoints, retries, pagination bounds, and clock injection for AlpacaProvider.
@@ -33,17 +41,18 @@ type AlpacaOptions struct {
 }
 
 type AlpacaProvider struct {
-	apiKey         string
-	apiSecret      string
-	stockFeed      string
-	optionsFeed    string
-	dataBaseURL    string
-	tradingBaseURL string
-	client         *http.Client
-	nowFn          func() time.Time
-	maxPages       int
-	maxRetries     int
-	retryDelay     time.Duration
+	apiKey          string
+	apiSecret       string
+	stockFeed       string
+	optionsFeed     string
+	sipDelayMinutes int
+	dataBaseURL     string
+	tradingBaseURL  string
+	client          *http.Client
+	nowFn           func() time.Time
+	maxPages        int
+	maxRetries      int
+	retryDelay      time.Duration
 }
 
 func NewAlpacaProvider(cfg config.DataConfig) *AlpacaProvider {
@@ -71,19 +80,106 @@ func NewAlpacaProviderWithOptions(cfg config.DataConfig, opts AlpacaOptions) *Al
 	if retryDelay <= 0 {
 		retryDelay = 200 * time.Millisecond
 	}
-	return &AlpacaProvider{
-		apiKey:         cfg.AlpacaAPIKey,
-		apiSecret:      cfg.AlpacaAPISecret,
-		stockFeed:      defaultString(cfg.AlpacaFeed, "iex"),
-		optionsFeed:    defaultString(cfg.OptionsFeed, "opra"),
-		dataBaseURL:    strings.TrimRight(defaultString(opts.DataBaseURL, alpacaBaseURL), "/"),
-		tradingBaseURL: strings.TrimRight(defaultString(opts.TradingBaseURL, alpacaTradingBaseURL), "/"),
-		client:         client,
-		nowFn:          nowFn,
-		maxPages:       maxPages,
-		maxRetries:     maxRetries,
-		retryDelay:     retryDelay,
+	sipDelay := config.DefaultSIPDelayMinutes
+	if cfg.SIPDelayMinutes > 0 {
+		sipDelay = cfg.SIPDelayMinutes
+	} else if cfg.SIPDelayMinutes == 0 && cfg.SIPDelaySet {
+		sipDelay = 0
 	}
+	return &AlpacaProvider{
+		apiKey:          cfg.AlpacaAPIKey,
+		apiSecret:       cfg.AlpacaAPISecret,
+		stockFeed:       defaultString(cfg.AlpacaFeed, config.DefaultAlpacaStockFeed),
+		optionsFeed:     defaultString(cfg.OptionsFeed, config.DefaultAlpacaOptionsFeed),
+		sipDelayMinutes: sipDelay,
+		dataBaseURL:     strings.TrimRight(defaultString(opts.DataBaseURL, alpacaBaseURL), "/"),
+		tradingBaseURL:  strings.TrimRight(defaultString(opts.TradingBaseURL, alpacaTradingBaseURL), "/"),
+		client:          client,
+		nowFn:           nowFn,
+		maxPages:        maxPages,
+		maxRetries:      maxRetries,
+		retryDelay:      retryDelay,
+	}
+}
+
+// StockFeed returns the configured Alpaca stock data feed.
+func (p *AlpacaProvider) StockFeed() string { return p.stockFeed }
+
+// OptionsFeed returns the configured Alpaca options data feed.
+func (p *AlpacaProvider) OptionsFeed() string { return p.optionsFeed }
+
+// SIPDelayMinutes returns the delay buffer used when clamping historical end timestamps.
+func (p *AlpacaProvider) SIPDelayMinutes() int { return p.sipDelayMinutes }
+
+// StockStreamURL returns the Alpaca stock WebSocket endpoint URL for the configured feed.
+// Note: options-scout does not include a WebSocket client; this helper defines the feed-driven URL.
+func (p *AlpacaProvider) StockStreamURL() string {
+	return alpacaStreamBaseURL + "/v2/" + url.PathEscape(p.stockFeed)
+}
+
+// OptionsStreamURL returns the Alpaca options WebSocket endpoint URL for the configured feed.
+// Note: options-scout does not include a WebSocket client; this helper defines the feed-driven URL.
+func (p *AlpacaProvider) OptionsStreamURL() string {
+	return alpacaStreamBaseURL + "/v1beta1/" + url.PathEscape(p.optionsFeed)
+}
+
+// ValidateStreamSubscriptions enforces explicit option contract symbols and Basic-tier subscription caps.
+func (p *AlpacaProvider) ValidateStreamSubscriptions(stockSymbols, optionContracts []string) error {
+	for _, sym := range optionContracts {
+		s := strings.TrimSpace(sym)
+		if s == "" || s == "*" {
+			return fmt.Errorf("alpaca stream: option contract subscription must be an explicit OCC symbol, got %q", sym)
+		}
+	}
+	if strings.EqualFold(p.stockFeed, "iex") && len(stockSymbols) > BasicMaxStockStreamSymbols {
+		return fmt.Errorf("alpaca stream: %d stock symbols exceeds Basic tier limit %d", len(stockSymbols), BasicMaxStockStreamSymbols)
+	}
+	if !strings.EqualFold(p.optionsFeed, "opra") && len(optionContracts) > BasicMaxOptionSubscriptions {
+		return fmt.Errorf("alpaca stream: %d option contracts exceeds Basic tier limit %d", len(optionContracts), BasicMaxOptionSubscriptions)
+	}
+	return nil
+}
+
+// clampEnd clamps a requested historical end timestamp to min(end, UTC now - sipDelayMinutes).
+// A zero end timestamp defaults to the cutoff (or UTC now when sipDelayMinutes <= 0).
+func (p *AlpacaProvider) clampEnd(end time.Time) time.Time {
+	nowUTC := p.nowFn().UTC()
+	if p.sipDelayMinutes <= 0 {
+		if end.IsZero() {
+			return nowUTC
+		}
+		return end.UTC()
+	}
+	cutoff := nowUTC.Add(-time.Duration(p.sipDelayMinutes) * time.Minute)
+	if end.IsZero() || end.UTC().After(cutoff) {
+		return cutoff
+	}
+	return end.UTC()
+}
+
+func (p *AlpacaProvider) shouldClampStockFeed(feed string) bool {
+	return strings.EqualFold(strings.TrimSpace(feed), "sip") && p.sipDelayMinutes > 0
+}
+
+func (p *AlpacaProvider) shouldClampOptionsHistory() bool {
+	return !strings.EqualFold(strings.TrimSpace(p.optionsFeed), "opra") && p.sipDelayMinutes > 0
+}
+
+// OptionQuote represents a quote returned by Alpaca options quote endpoints.
+type OptionQuote struct {
+	Timestamp time.Time
+	Bid       float64
+	BidSize   int
+	Ask       float64
+	AskSize   int
+	Feed      string
+}
+
+// OptionTrade represents a trade returned by Alpaca options trade endpoints.
+type OptionTrade struct {
+	Timestamp time.Time
+	Price     float64
+	Size      int
 }
 
 func (p *AlpacaProvider) Name() string {
@@ -572,21 +668,37 @@ func (p *AlpacaProvider) MarketClock() (*ClockInfo, error) {
 }
 
 func (p *AlpacaProvider) bars(symbol, timeframe string, count int) ([]marketdata.Candle, error) {
-	if count <= 0 {
-		count = 1
+	return p.StockBars(context.Background(), symbol, timeframe, time.Time{}, time.Time{}, count, p.stockFeed)
+}
+
+// StockBars fetches historical stock bars pinned to the specified feed (defaulting to the configured stock feed).
+// When querying SIP with a positive delay buffer, end is clamped via clampEnd to avoid 403s near the 15-minute cutoff.
+func (p *AlpacaProvider) StockBars(ctx context.Context, symbol, timeframe string, start, end time.Time, limit int, feed string) ([]marketdata.Candle, error) {
+	if limit <= 0 {
+		limit = 1
+	}
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	effectiveFeed := defaultString(strings.TrimSpace(feed), p.stockFeed)
+	q := url.Values{
+		"symbols":   []string{sym},
+		"timeframe": []string{timeframe},
+		"limit":     []string{strconv.Itoa(limit)},
+		"sort":      []string{"asc"},
+		"feed":      []string{effectiveFeed},
+	}
+	if !start.IsZero() {
+		q.Set("start", start.UTC().Format(time.RFC3339))
+	}
+	if p.shouldClampStockFeed(effectiveFeed) {
+		q.Set("end", p.clampEnd(end).Format(time.RFC3339))
+	} else if !end.IsZero() {
+		q.Set("end", end.UTC().Format(time.RFC3339))
 	}
 	var payload stockBarsResponse
-	err := p.getWithRetry(context.Background(), p.dataBaseURL, "/v2/stocks/bars", url.Values{
-		"symbols":   []string{strings.ToUpper(symbol)},
-		"timeframe": []string{timeframe},
-		"limit":     []string{strconv.Itoa(count)},
-		"sort":      []string{"asc"},
-		"feed":      []string{p.stockFeed},
-	}, &payload)
-	if err != nil {
+	if err := p.getWithRetry(ctx, p.dataBaseURL, "/v2/stocks/bars", q, &payload); err != nil {
 		return nil, err
 	}
-	rows := payload.Bars[strings.ToUpper(symbol)]
+	rows := payload.Bars[sym]
 	candles := make([]marketdata.Candle, 0, len(rows))
 	for _, row := range rows {
 		candles = append(candles, marketdata.Candle{
@@ -599,6 +711,219 @@ func (p *AlpacaProvider) bars(symbol, timeframe string, count int) ([]marketdata
 		})
 	}
 	return candles, nil
+}
+
+// LatestStockQuote fetches the latest stock quote pinned to the configured stock feed.
+func (p *AlpacaProvider) LatestStockQuote(ctx context.Context, symbol string) (*marketdata.Quote, error) {
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	path := fmt.Sprintf("/v2/stocks/%s/quotes/latest", url.PathEscape(sym))
+	var payload struct {
+		Quote snapshotQuote `json:"quote"`
+	}
+	if err := p.getWithRetry(ctx, p.dataBaseURL, path, url.Values{"feed": {p.stockFeed}}, &payload); err != nil {
+		return nil, err
+	}
+	mid := 0.0
+	if payload.Quote.BidPrice > 0 && payload.Quote.AskPrice >= payload.Quote.BidPrice {
+		mid = (payload.Quote.BidPrice + payload.Quote.AskPrice) / 2
+	}
+	return &marketdata.Quote{
+		Symbol:    sym,
+		Last:      mid,
+		Bid:       payload.Quote.BidPrice,
+		Ask:       payload.Quote.AskPrice,
+		Timestamp: parseTimestamp(payload.Quote.Timestamp),
+	}, nil
+}
+
+// LatestStockTrade fetches the latest stock trade pinned to the configured stock feed.
+func (p *AlpacaProvider) LatestStockTrade(ctx context.Context, symbol string) (float64, time.Time, error) {
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	path := fmt.Sprintf("/v2/stocks/%s/trades/latest", url.PathEscape(sym))
+	var payload struct {
+		Trade snapshotTrade `json:"trade"`
+	}
+	if err := p.getWithRetry(ctx, p.dataBaseURL, path, url.Values{"feed": {p.stockFeed}}, &payload); err != nil {
+		return 0, time.Time{}, err
+	}
+	return payload.Trade.Price, parseTimestamp(payload.Trade.Timestamp), nil
+}
+
+// LatestStockBar fetches the latest stock bar pinned to the configured stock feed.
+func (p *AlpacaProvider) LatestStockBar(ctx context.Context, symbol string) (*marketdata.Candle, error) {
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	path := fmt.Sprintf("/v2/stocks/%s/bars/latest", url.PathEscape(sym))
+	var payload struct {
+		Bar barRow `json:"bar"`
+	}
+	if err := p.getWithRetry(ctx, p.dataBaseURL, path, url.Values{"feed": {p.stockFeed}}, &payload); err != nil {
+		return nil, err
+	}
+	return &marketdata.Candle{
+		Time:   parseTimestamp(payload.Bar.Timestamp),
+		Open:   payload.Bar.Open,
+		High:   payload.Bar.High,
+		Low:    payload.Bar.Low,
+		Close:  payload.Bar.Close,
+		Volume: payload.Bar.Volume,
+	}, nil
+}
+
+// LatestOptionQuotes fetches latest option quotes pinned to the configured options feed.
+func (p *AlpacaProvider) LatestOptionQuotes(ctx context.Context, contractSymbols []string) (map[string]OptionQuote, error) {
+	syms := normalizeSymbolsParam(contractSymbols)
+	if syms == "" {
+		return nil, fmt.Errorf("alpaca options quotes latest: at least one contract symbol is required")
+	}
+	var payload struct {
+		Quotes map[string]snapshotQuote `json:"quotes"`
+	}
+	q := url.Values{
+		"symbols": {syms},
+		"feed":    {p.optionsFeed},
+	}
+	if err := p.getWithRetry(ctx, p.dataBaseURL, "/v1beta1/options/quotes/latest", q, &payload); err != nil {
+		return nil, err
+	}
+	out := make(map[string]OptionQuote, len(payload.Quotes))
+	for k, v := range payload.Quotes {
+		out[strings.ToUpper(strings.TrimSpace(k))] = OptionQuote{
+			Timestamp: parseTimestamp(v.Timestamp),
+			Bid:       v.BidPrice,
+			BidSize:   v.BidSize,
+			Ask:       v.AskPrice,
+			AskSize:   v.AskSize,
+			Feed:      strings.ToLower(strings.TrimSpace(v.Feed)),
+		}
+	}
+	return out, nil
+}
+
+// LatestOptionTrades fetches latest option trades pinned to the configured options feed.
+func (p *AlpacaProvider) LatestOptionTrades(ctx context.Context, contractSymbols []string) (map[string]OptionTrade, error) {
+	syms := normalizeSymbolsParam(contractSymbols)
+	if syms == "" {
+		return nil, fmt.Errorf("alpaca options trades latest: at least one contract symbol is required")
+	}
+	var payload struct {
+		Trades map[string]snapshotTrade `json:"trades"`
+	}
+	q := url.Values{
+		"symbols": {syms},
+		"feed":    {p.optionsFeed},
+	}
+	if err := p.getWithRetry(ctx, p.dataBaseURL, "/v1beta1/options/trades/latest", q, &payload); err != nil {
+		return nil, err
+	}
+	out := make(map[string]OptionTrade, len(payload.Trades))
+	for k, v := range payload.Trades {
+		out[strings.ToUpper(strings.TrimSpace(k))] = OptionTrade{
+			Timestamp: parseTimestamp(v.Timestamp),
+			Price:     v.Price,
+			Size:      v.Size,
+		}
+	}
+	return out, nil
+}
+
+// OptionBars fetches historical option bars. Alpaca rejects a feed query parameter on /v1beta1/options/bars
+// (HTTP 400); on non-OPRA feeds, end is clamped via clampEnd to avoid HTTP 403 within the 15-minute window.
+func (p *AlpacaProvider) OptionBars(ctx context.Context, contractSymbols []string, timeframe string, start, end time.Time, limit int) (map[string][]marketdata.Candle, error) {
+	syms := normalizeSymbolsParam(contractSymbols)
+	if syms == "" {
+		return nil, fmt.Errorf("alpaca options bars: at least one contract symbol is required")
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	q := url.Values{
+		"symbols":   {syms},
+		"timeframe": {timeframe},
+		"limit":     {strconv.Itoa(limit)},
+	}
+	if !start.IsZero() {
+		q.Set("start", start.UTC().Format(time.RFC3339))
+	}
+	if p.shouldClampOptionsHistory() {
+		q.Set("end", p.clampEnd(end).Format(time.RFC3339))
+	} else if !end.IsZero() {
+		q.Set("end", end.UTC().Format(time.RFC3339))
+	}
+	var payload struct {
+		Bars map[string][]barRow `json:"bars"`
+	}
+	if err := p.getWithRetry(ctx, p.dataBaseURL, "/v1beta1/options/bars", q, &payload); err != nil {
+		return nil, err
+	}
+	out := make(map[string][]marketdata.Candle, len(payload.Bars))
+	for k, rows := range payload.Bars {
+		candles := make([]marketdata.Candle, 0, len(rows))
+		for _, row := range rows {
+			candles = append(candles, marketdata.Candle{
+				Time:   parseTimestamp(row.Timestamp),
+				Open:   row.Open,
+				High:   row.High,
+				Low:    row.Low,
+				Close:  row.Close,
+				Volume: row.Volume,
+			})
+		}
+		out[strings.ToUpper(strings.TrimSpace(k))] = candles
+	}
+	return out, nil
+}
+
+// OptionTrades fetches historical option trades. Alpaca rejects a feed query parameter on /v1beta1/options/trades
+// (HTTP 400); on non-OPRA feeds, end is clamped via clampEnd to avoid HTTP 403 within the 15-minute window.
+func (p *AlpacaProvider) OptionTrades(ctx context.Context, contractSymbols []string, start, end time.Time, limit int) (map[string][]OptionTrade, error) {
+	syms := normalizeSymbolsParam(contractSymbols)
+	if syms == "" {
+		return nil, fmt.Errorf("alpaca options trades: at least one contract symbol is required")
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	q := url.Values{
+		"symbols": {syms},
+		"limit":   {strconv.Itoa(limit)},
+	}
+	if !start.IsZero() {
+		q.Set("start", start.UTC().Format(time.RFC3339))
+	}
+	if p.shouldClampOptionsHistory() {
+		q.Set("end", p.clampEnd(end).Format(time.RFC3339))
+	} else if !end.IsZero() {
+		q.Set("end", end.UTC().Format(time.RFC3339))
+	}
+	var payload struct {
+		Trades map[string][]snapshotTrade `json:"trades"`
+	}
+	if err := p.getWithRetry(ctx, p.dataBaseURL, "/v1beta1/options/trades", q, &payload); err != nil {
+		return nil, err
+	}
+	out := make(map[string][]OptionTrade, len(payload.Trades))
+	for k, rows := range payload.Trades {
+		trades := make([]OptionTrade, 0, len(rows))
+		for _, row := range rows {
+			trades = append(trades, OptionTrade{
+				Timestamp: parseTimestamp(row.Timestamp),
+				Price:     row.Price,
+				Size:      row.Size,
+			})
+		}
+		out[strings.ToUpper(strings.TrimSpace(k))] = trades
+	}
+	return out, nil
+}
+
+func normalizeSymbolsParam(symbols []string) string {
+	cleaned := make([]string, 0, len(symbols))
+	for _, s := range symbols {
+		if v := strings.ToUpper(strings.TrimSpace(s)); v != "" {
+			cleaned = append(cleaned, v)
+		}
+	}
+	return strings.Join(cleaned, ",")
 }
 
 func (p *AlpacaProvider) getWithRetry(ctx context.Context, baseURL, path string, query url.Values, dst any) error {
@@ -631,7 +956,7 @@ func (p *AlpacaProvider) getOnce(ctx context.Context, baseURL, path string, quer
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("alpaca request build failed: %s", p.redactSecrets(err.Error()))
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("APCA-API-KEY-ID", p.apiKey)
@@ -639,7 +964,7 @@ func (p *AlpacaProvider) getOnce(ctx context.Context, baseURL, path string, quer
 
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return true, fmt.Errorf("alpaca request failed: %w", err)
+		return true, fmt.Errorf("alpaca request failed: %s", p.redactSecrets(err.Error()))
 	}
 	defer resp.Body.Close()
 
@@ -651,15 +976,26 @@ func (p *AlpacaProvider) getOnce(ctx context.Context, baseURL, path string, quer
 		}
 		_ = json.NewDecoder(resp.Body).Decode(&apiErr)
 		if apiErr.Message != "" {
-			return retryable, fmt.Errorf("alpaca request failed (http %d): %s", resp.StatusCode, apiErr.Message)
+			return retryable, fmt.Errorf("alpaca request failed (http %d): %s", resp.StatusCode, p.redactSecrets(apiErr.Message))
 		}
 		return retryable, fmt.Errorf("alpaca request failed: http %d", resp.StatusCode)
 	}
 
 	if err := json.NewDecoder(resp.Body).Decode(dst); err != nil {
-		return false, fmt.Errorf("alpaca decode failed: %w", err)
+		return false, fmt.Errorf("alpaca decode failed: %s", p.redactSecrets(err.Error()))
 	}
 	return false, nil
+}
+
+func (p *AlpacaProvider) redactSecrets(s string) string {
+	out := s
+	if p.apiKey != "" {
+		out = strings.ReplaceAll(out, p.apiKey, "<REDACTED>")
+	}
+	if p.apiSecret != "" {
+		out = strings.ReplaceAll(out, p.apiSecret, "<REDACTED>")
+	}
+	return out
 }
 
 type stockSnapshotResponse struct {

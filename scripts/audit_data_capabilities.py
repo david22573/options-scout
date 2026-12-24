@@ -28,6 +28,10 @@ from typing import Any
 
 ALLOWED_HOST = "data.alpaca.markets"
 BASE_URL = f"https://{ALLOWED_HOST}"
+DEFAULT_STOCK_FEED = "iex"
+DEFAULT_OPTIONS_FEED = "indicative"
+DEFAULT_SIP_DELAY_MINUTES = 16
+SKIP_BASIC_TIER = "SKIP (Basic tier)"
 REQUEST_DELAY_SEC = 0.20
 REQUEST_TIMEOUT_SEC = 20
 INTERESTING_HEADERS = (
@@ -37,6 +41,135 @@ INTERESTING_HEADERS = (
     "X-RateLimit-Remaining",
     "X-RateLimit-Reset",
 )
+
+
+def _lookup_env(name: str, dotenv_map: dict[str, str], environ: dict[str, str]) -> str:
+    val = environ.get(name)
+    if val is not None and str(val).strip() != "":
+        return str(val).strip()
+    val = dotenv_map.get(name)
+    if val is not None and str(val).strip() != "":
+        return str(val).strip()
+    return ""
+
+
+def resolve_feed_config(
+    dotenv_map: dict[str, str],
+    environ: dict[str, str] | None = None,
+) -> tuple[str, str, int]:
+    """Resolve (stock_feed, options_feed, sip_delay_minutes) with precedence:
+    new env vars (ALPACA_STOCK_FEED / ALPACA_OPTIONS_FEED) > legacy env vars
+    (ALPACA_FEED / OPTIONS_FEED) > Basic free-tier defaults.
+    Within each variable name, process environ overrides dotenv_map.
+    """
+    env_src = environ if environ is not None else {}
+    stock_feed = (
+        _lookup_env("ALPACA_STOCK_FEED", dotenv_map, env_src)
+        or _lookup_env("ALPACA_FEED", dotenv_map, env_src)
+        or DEFAULT_STOCK_FEED
+    )
+    options_feed = (
+        _lookup_env("ALPACA_OPTIONS_FEED", dotenv_map, env_src)
+        or _lookup_env("OPTIONS_FEED", dotenv_map, env_src)
+        or DEFAULT_OPTIONS_FEED
+    )
+    delay_raw = _lookup_env("ALPACA_SIP_DELAY_MINUTES", dotenv_map, env_src)
+    if delay_raw == "":
+        delay_minutes = DEFAULT_SIP_DELAY_MINUTES
+    else:
+        try:
+            delay_minutes = int(delay_raw)
+        except ValueError as exc:
+            raise ValueError(f"invalid ALPACA_SIP_DELAY_MINUTES: {delay_raw!r}") from exc
+        if delay_minutes < 0:
+            raise ValueError(f"ALPACA_SIP_DELAY_MINUTES must be >= 0, got {delay_minutes}")
+    return stock_feed, options_feed, delay_minutes
+
+
+def clamp_end(
+    requested_end: dt.datetime | None,
+    now_utc: dt.datetime,
+    delay_minutes: int,
+) -> dt.datetime:
+    """Clamp requested_end to min(requested_end, now_utc - delay_minutes)."""
+    now = now_utc.astimezone(dt.timezone.utc) if now_utc.tzinfo else now_utc.replace(tzinfo=dt.timezone.utc)
+    if delay_minutes <= 0:
+        if requested_end is None:
+            return now
+        return requested_end.astimezone(dt.timezone.utc) if requested_end.tzinfo else requested_end.replace(tzinfo=dt.timezone.utc)
+    cutoff = now - dt.timedelta(minutes=delay_minutes)
+    if requested_end is None:
+        return cutoff
+    req = requested_end.astimezone(dt.timezone.utc) if requested_end.tzinfo else requested_end.replace(tzinfo=dt.timezone.utc)
+    return cutoff if req > cutoff else req
+
+
+def format_utc(ts: dt.datetime) -> str:
+    return ts.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def should_run_realtime_sip(stock_feed: str) -> bool:
+    return stock_feed.strip().lower() == "sip"
+
+
+def should_run_realtime_opra(options_feed: str) -> bool:
+    return options_feed.strip().lower() == "opra"
+
+
+def evaluate_tier_checks(
+    probes: list[dict[str, Any]],
+    stock_feed: str,
+    options_feed: str,
+) -> dict[str, Any]:
+    by_name = {p.get("name"): p for p in probes}
+    http_403_count = sum(1 for p in probes if p.get("http_status") == 403)
+    skipped_count = sum(1 for p in probes if p.get("status") == SKIP_BASIC_TIER)
+    strict_failures: list[str] = []
+
+    free_required = (
+        "anchor_spy_1d_iex",
+        "spy_1d_sip_delay_minus_16m",
+        "spy_snapshot_iex",
+        "spy_opt_snapshots_indicative",
+    )
+    for name in free_required:
+        rec = by_name.get(name)
+        if not rec or rec.get("skipped") or rec.get("http_status") != 200:
+            strict_failures.append(f"{name}: expected 200, got {rec.get('http_status') if rec else 'missing'}")
+
+    if should_run_realtime_sip(stock_feed):
+        sip_required = (
+            "spy_1d_recent_sip_now",
+            "spy_1d_sip_delay_minus_14m",
+            "spy_snapshot_sip",
+            "pfe_snapshot_sip",
+        )
+        for name in sip_required:
+            rec = by_name.get(name)
+            if not rec or rec.get("skipped") or rec.get("http_status") != 200:
+                status = rec.get("status") if (rec and rec.get("skipped")) else (rec.get("http_status") if rec else "missing")
+                strict_failures.append(f"{name}: strict sip check failed ({status})")
+
+    if should_run_realtime_opra(options_feed):
+        opra_required = (
+            "spy_opt_snapshots_opra",
+            "pfe_opt_snapshots_opra",
+            "active_occ_quotes_latest_opra",
+            "active_occ_hist_bars_1d_end_now",
+            "active_occ_hist_trades_end_now",
+        )
+        for name in opra_required:
+            rec = by_name.get(name)
+            if not rec or rec.get("skipped") or rec.get("http_status") != 200:
+                status = rec.get("status") if (rec and rec.get("skipped")) else (rec.get("http_status") if rec else "missing")
+                strict_failures.append(f"{name}: strict opra check failed ({status})")
+
+    return {
+        "passed": http_403_count == 0 and len(strict_failures) == 0,
+        "http_403_count": http_403_count,
+        "skipped_count": skipped_count,
+        "strict_failures": strict_failures,
+    }
 
 
 def load_dotenv(path: pathlib.Path) -> dict[str, str]:
@@ -229,6 +362,29 @@ class AlpacaDataAuditor:
         redacted = self.redact(record)
         self.results.append(redacted)
         return redacted, parsed_json
+
+    def skip(
+        self,
+        name: str,
+        capability: str,
+        path: str,
+        params: dict[str, Any] | None = None,
+        reason: str = SKIP_BASIC_TIER,
+    ) -> dict[str, Any]:
+        record: dict[str, Any] = {
+            "name": name,
+            "capability": capability,
+            "method": "GET",
+            "host": ALLOWED_HOST,
+            "path": path,
+            "params": {k: v for k, v in (params or {}).items() if v is not None and v != ""},
+            "http_status": None,
+            "skipped": True,
+            "status": reason,
+        }
+        redacted = self.redact(record)
+        self.results.append(redacted)
+        return redacted
 
 
 def default_summary(payload: Any) -> Any:
@@ -431,6 +587,9 @@ def main() -> int:
     marketdata_provider = os.environ.get("MARKETDATA_PROVIDER") or env.get("MARKETDATA_PROVIDER", "")
     alpaca_feed = os.environ.get("ALPACA_FEED") or env.get("ALPACA_FEED", "")
     options_feed = os.environ.get("OPTIONS_FEED") or env.get("OPTIONS_FEED", "")
+    stock_feed, resolved_options_feed, sip_delay_minutes = resolve_feed_config(env, dict(os.environ))
+    run_sip_realtime = should_run_realtime_sip(stock_feed)
+    run_opra_realtime = should_run_realtime_opra(resolved_options_feed)
 
     if not api_key or not api_secret:
         print("ERROR: Missing ALPACA_API_KEY_ID or ALPACA_API_SECRET_KEY in .env/env", file=sys.stderr)
@@ -462,9 +621,9 @@ def main() -> int:
     )
     server_now = parse_server_date(anchor_rec.get("headers", {}))
     server_date = server_now.date()
-    end_minus_25m = (server_now - dt.timedelta(minutes=25)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    end_minus_16m = (server_now - dt.timedelta(minutes=16)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    end_minus_14m = (server_now - dt.timedelta(minutes=14)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    end_minus_25m = format_utc(clamp_end(server_now - dt.timedelta(minutes=25), server_now, sip_delay_minutes))
+    delayed_sip_end = format_utc(clamp_end(server_now - dt.timedelta(minutes=16), server_now, sip_delay_minutes))
+    end_minus_14m = format_utc(server_now - dt.timedelta(minutes=14))
     d_10d = (server_date - dt.timedelta(days=10)).isoformat()
     d_30d = (server_date - dt.timedelta(days=30)).isoformat()
     d_14d = (server_date - dt.timedelta(days=14)).isoformat()
@@ -476,12 +635,28 @@ def main() -> int:
 
     # Use most recent completed bar date if available for intraday session probe
     recent_bar_date = (server_date - dt.timedelta(days=1)).isoformat()
+    prev_bar_date = None
     if isinstance(anchor_json, dict):
         spy_bars = (anchor_json.get("bars") or {}).get("SPY") or []
         if spy_bars:
             ts = str(spy_bars[0].get("t", ""))
             if len(ts) >= 10:
                 recent_bar_date = ts[:10]
+        if len(spy_bars) > 1:
+            ts2 = str(spy_bars[1].get("t", ""))
+            if len(ts2) >= 10:
+                prev_bar_date = ts2[:10]
+    intraday_date = recent_bar_date
+    intraday_start_dt = dt.datetime.fromisoformat(f"{intraday_date}T14:30:00+00:00")
+    intraday_end_dt = dt.datetime.fromisoformat(f"{intraday_date}T21:00:00+00:00")
+    clamped_intraday_end_dt = clamp_end(intraday_end_dt, server_now, sip_delay_minutes)
+    if clamped_intraday_end_dt <= intraday_start_dt:
+        intraday_date = prev_bar_date or (dt.date.fromisoformat(recent_bar_date) - dt.timedelta(days=1)).isoformat()
+        intraday_start_dt = dt.datetime.fromisoformat(f"{intraday_date}T14:30:00+00:00")
+        intraday_end_dt = dt.datetime.fromisoformat(f"{intraday_date}T21:00:00+00:00")
+        clamped_intraday_end_dt = clamp_end(intraday_end_dt, server_now, sip_delay_minutes)
+    intraday_start = format_utc(intraday_start_dt)
+    intraday_end_clamped = format_utc(clamped_intraday_end_dt)
 
     # ------------------------------------------------------------------
     # 1. Historical underlying OHLCV
@@ -493,13 +668,21 @@ def main() -> int:
         {"symbols": "SPY", "timeframe": "1Day", "start": d_10d, "end": server_date.isoformat(), "feed": "iex", "limit": 10},
         sample_transform=summarize_stock_bars("SPY"),
     )
-    auditor.get(
-        "spy_1d_recent_sip_now",
-        "underlying_ohlcv",
-        "/v2/stocks/bars",
-        {"symbols": "SPY", "timeframe": "1Day", "start": d_10d, "end": server_now.strftime("%Y-%m-%dT%H:%M:%SZ"), "feed": "sip", "limit": 10},
-        sample_transform=summarize_stock_bars("SPY"),
-    )
+    if run_sip_realtime:
+        auditor.get(
+            "spy_1d_recent_sip_now",
+            "underlying_ohlcv",
+            "/v2/stocks/bars",
+            {"symbols": "SPY", "timeframe": "1Day", "start": d_10d, "end": format_utc(server_now), "feed": "sip", "limit": 10},
+            sample_transform=summarize_stock_bars("SPY"),
+        )
+    else:
+        auditor.skip(
+            "spy_1d_recent_sip_now",
+            "underlying_ohlcv",
+            "/v2/stocks/bars",
+            {"symbols": "SPY", "timeframe": "1Day", "start": d_10d, "feed": "sip", "limit": 10},
+        )
     auditor.get(
         "spy_1d_recent_sip_minus25m",
         "underlying_ohlcv",
@@ -535,8 +718,8 @@ def main() -> int:
         {
             "symbols": "SPY",
             "timeframe": "1Min",
-            "start": f"{recent_bar_date}T14:30:00Z",
-            "end": f"{recent_bar_date}T21:00:00Z",
+            "start": intraday_start,
+            "end": intraday_end_clamped,
             "feed": "sip",
             "limit": 1000,
         },
@@ -563,8 +746,8 @@ def main() -> int:
         {
             "symbols": "SPY",
             "timeframe": "5Min",
-            "start": f"{recent_bar_date}T14:30:00Z",
-            "end": f"{recent_bar_date}T21:00:00Z",
+            "start": intraday_start,
+            "end": intraday_end_clamped,
             "feed": "sip",
             "limit": 500,
         },
@@ -586,14 +769,28 @@ def main() -> int:
                 sample_transform=summarize_stock_bars("SPY"),
             )
     # Check earliest SPY 1Day bar on sip vs iex + SIP delay boundary
-    for label, end_ts in (("minus_14m", end_minus_14m), ("minus_16m", end_minus_16m)):
+    if run_sip_realtime:
         auditor.get(
-            f"spy_1d_sip_delay_{label}",
+            "spy_1d_sip_delay_minus_14m",
             "underlying_ohlcv",
             "/v2/stocks/bars",
-            {"symbols": "SPY", "timeframe": "1Day", "start": d_10d, "end": end_ts, "feed": "sip", "limit": 5},
+            {"symbols": "SPY", "timeframe": "1Day", "start": d_10d, "end": end_minus_14m, "feed": "sip", "limit": 5},
             sample_transform=summarize_stock_bars("SPY"),
         )
+    else:
+        auditor.skip(
+            "spy_1d_sip_delay_minus_14m",
+            "underlying_ohlcv",
+            "/v2/stocks/bars",
+            {"symbols": "SPY", "timeframe": "1Day", "start": d_10d, "end": end_minus_14m, "feed": "sip", "limit": 5},
+        )
+    auditor.get(
+        "spy_1d_sip_delay_minus_16m",
+        "underlying_ohlcv",
+        "/v2/stocks/bars",
+        {"symbols": "SPY", "timeframe": "1Day", "start": d_10d, "end": delayed_sip_end, "feed": "sip", "limit": 5},
+        sample_transform=summarize_stock_bars("SPY"),
+    )
     for feed in ("iex", "sip"):
         auditor.get(
             f"spy_1d_earliest_{feed}",
@@ -638,6 +835,14 @@ def main() -> int:
     # Stock snapshots
     for sym in ("SPY", "PFE"):
         for feed in ("iex", "sip"):
+            if feed == "sip" and not run_sip_realtime:
+                auditor.skip(
+                    f"{sym.lower()}_snapshot_{feed}",
+                    "underlying_ohlcv",
+                    f"/v2/stocks/{sym}/snapshot",
+                    {"feed": feed},
+                )
+                continue
             auditor.get(
                 f"{sym.lower()}_snapshot_{feed}",
                 "underlying_ohlcv",
@@ -648,13 +853,22 @@ def main() -> int:
     # ------------------------------------------------------------------
     # 2. OPRA vs indicative options data & live chain snapshots
     # ------------------------------------------------------------------
-    opt_snap_opra_rec, opt_snap_opra_json = auditor.get(
-        "spy_opt_snapshots_opra",
-        "opra_vs_indicative",
-        "/v1beta1/options/snapshots/SPY",
-        {"feed": "opra", "limit": 10},
-        sample_transform=summarize_option_snapshots,
-    )
+    if run_opra_realtime:
+        opt_snap_opra_rec, opt_snap_opra_json = auditor.get(
+            "spy_opt_snapshots_opra",
+            "opra_vs_indicative",
+            "/v1beta1/options/snapshots/SPY",
+            {"feed": "opra", "limit": 10},
+            sample_transform=summarize_option_snapshots,
+        )
+    else:
+        opt_snap_opra_rec = auditor.skip(
+            "spy_opt_snapshots_opra",
+            "opra_vs_indicative",
+            "/v1beta1/options/snapshots/SPY",
+            {"feed": "opra", "limit": 10},
+        )
+        opt_snap_opra_json = None
     opt_snap_ind_rec, opt_snap_ind_json = auditor.get(
         "spy_opt_snapshots_indicative",
         "opra_vs_indicative",
@@ -669,13 +883,21 @@ def main() -> int:
         {"limit": 10},
         sample_transform=summarize_option_snapshots,
     )
-    auditor.get(
-        "pfe_opt_snapshots_opra",
-        "opra_vs_indicative",
-        "/v1beta1/options/snapshots/PFE",
-        {"feed": "opra", "limit": 10},
-        sample_transform=summarize_option_snapshots,
-    )
+    if run_opra_realtime:
+        auditor.get(
+            "pfe_opt_snapshots_opra",
+            "opra_vs_indicative",
+            "/v1beta1/options/snapshots/PFE",
+            {"feed": "opra", "limit": 10},
+            sample_transform=summarize_option_snapshots,
+        )
+    else:
+        auditor.skip(
+            "pfe_opt_snapshots_opra",
+            "opra_vs_indicative",
+            "/v1beta1/options/snapshots/PFE",
+            {"feed": "opra", "limit": 10},
+        )
     auditor.get(
         "pfe_opt_snapshots_indicative",
         "opra_vs_indicative",
@@ -684,7 +906,7 @@ def main() -> int:
         sample_transform=summarize_option_snapshots,
     )
 
-    working_opt_feed = "opra" if opt_snap_opra_rec["http_status"] == 200 else "indicative"
+    working_opt_feed = "opra" if (run_opra_realtime and opt_snap_opra_rec.get("http_status") == 200) else resolved_options_feed
     # Pagination test on option chain snapshots (limit=100)
     opt_pg1_rec, opt_pg1_json = auditor.get(
         f"spy_opt_snapshots_pagination_page1_{working_opt_feed}",
@@ -764,6 +986,14 @@ def main() -> int:
             label = feed if feed else "default_feed"
             if feed:
                 params["feed"] = feed
+            if feed == "opra" and not run_opra_realtime:
+                auditor.skip(
+                    f"active_occ_quotes_latest_{label}",
+                    "opra_vs_indicative",
+                    "/v1beta1/options/quotes/latest",
+                    params,
+                )
+                continue
             auditor.get(
                 f"active_occ_quotes_latest_{label}",
                 "opra_vs_indicative",
@@ -779,18 +1009,30 @@ def main() -> int:
     # ------------------------------------------------------------------
     # 3. Historical option bid/ask quotes (plus bars/trades comparison)
     # ------------------------------------------------------------------
-    hist_opt_end = end_minus_25m
+    hist_opt_end = (
+        format_utc(clamp_end(server_now, server_now, sip_delay_minutes))
+        if not run_opra_realtime
+        else end_minus_25m
+    )
     if active_occ:
         for feed in ("opra", "indicative", None):
             params = {
                 "symbols": active_occ,
                 "start": d_7d,
-                "end": server_now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "end": hist_opt_end,
                 "limit": 5,
             }
             label = feed if feed else "default_feed"
             if feed:
                 params["feed"] = feed
+            if feed == "opra" and not run_opra_realtime:
+                auditor.skip(
+                    f"active_occ_hist_quotes_{label}",
+                    "historical_option_quotes",
+                    "/v1beta1/options/quotes",
+                    params,
+                )
+                continue
             auditor.get(
                 f"active_occ_hist_quotes_{label}",
                 "historical_option_quotes",
@@ -798,14 +1040,22 @@ def main() -> int:
                 params,
                 sample_transform=summarize_option_quotes(active_occ),
             )
-        # Historical option bars (1Day and 1Min): compare end=now vs end=now-25m + feed param check
-        auditor.get(
-            "active_occ_hist_bars_1d_end_now",
-            "historical_option_quotes",
-            "/v1beta1/options/bars",
-            {"symbols": active_occ, "timeframe": "1Day", "start": d_14d, "end": server_now.strftime("%Y-%m-%dT%H:%M:%SZ"), "limit": 10},
-            sample_transform=summarize_option_bars(active_occ),
-        )
+        # Historical option bars (1Day and 1Min): gate end=now behind OPRA entitlement
+        if run_opra_realtime:
+            auditor.get(
+                "active_occ_hist_bars_1d_end_now",
+                "historical_option_quotes",
+                "/v1beta1/options/bars",
+                {"symbols": active_occ, "timeframe": "1Day", "start": d_14d, "end": format_utc(server_now), "limit": 10},
+                sample_transform=summarize_option_bars(active_occ),
+            )
+        else:
+            auditor.skip(
+                "active_occ_hist_bars_1d_end_now",
+                "historical_option_quotes",
+                "/v1beta1/options/bars",
+                {"symbols": active_occ, "timeframe": "1Day", "start": d_14d, "limit": 10},
+            )
         _, ob_json = auditor.get(
             "active_occ_hist_bars_1d_end_minus25m",
             "historical_option_quotes",
@@ -813,13 +1063,21 @@ def main() -> int:
             {"symbols": active_occ, "timeframe": "1Day", "start": d_14d, "end": hist_opt_end, "limit": 10},
             sample_transform=summarize_option_bars(active_occ),
         )
-        auditor.get(
-            "active_occ_hist_bars_1d_feed_opra",
-            "historical_option_quotes",
-            "/v1beta1/options/bars",
-            {"symbols": active_occ, "timeframe": "1Day", "start": d_14d, "end": hist_opt_end, "feed": "opra", "limit": 10},
-            sample_transform=summarize_option_bars(active_occ),
-        )
+        if run_opra_realtime:
+            auditor.get(
+                "active_occ_hist_bars_1d_feed_opra",
+                "historical_option_quotes",
+                "/v1beta1/options/bars",
+                {"symbols": active_occ, "timeframe": "1Day", "start": d_14d, "end": hist_opt_end, "feed": "opra", "limit": 10},
+                sample_transform=summarize_option_bars(active_occ),
+            )
+        else:
+            auditor.skip(
+                "active_occ_hist_bars_1d_feed_opra",
+                "historical_option_quotes",
+                "/v1beta1/options/bars",
+                {"symbols": active_occ, "timeframe": "1Day", "start": d_14d, "end": hist_opt_end, "feed": "opra", "limit": 10},
+            )
         auditor.get(
             "active_occ_hist_bars_1d_feed_indicative",
             "historical_option_quotes",
@@ -834,8 +1092,8 @@ def main() -> int:
             {
                 "symbols": active_occ,
                 "timeframe": "1Min",
-                "start": f"{recent_bar_date}T14:30:00Z",
-                "end": f"{recent_bar_date}T21:00:00Z",
+                "start": intraday_start,
+                "end": intraday_end_clamped,
                 "limit": 10,
             },
             sample_transform=summarize_option_bars(active_occ),
@@ -863,14 +1121,22 @@ def main() -> int:
                 },
                 sample_transform=summarize_option_bars(active_occ),
             )
-        # Historical option trades: end=now vs end=now-25m + feed param check + pagination
-        auditor.get(
-            "active_occ_hist_trades_end_now",
-            "historical_option_quotes",
-            "/v1beta1/options/trades",
-            {"symbols": active_occ, "start": d_7d, "end": server_now.strftime("%Y-%m-%dT%H:%M:%SZ"), "limit": 5},
-            sample_transform=summarize_option_trades(active_occ),
-        )
+        # Historical option trades: gate end=now behind OPRA entitlement
+        if run_opra_realtime:
+            auditor.get(
+                "active_occ_hist_trades_end_now",
+                "historical_option_quotes",
+                "/v1beta1/options/trades",
+                {"symbols": active_occ, "start": d_7d, "end": format_utc(server_now), "limit": 5},
+                sample_transform=summarize_option_trades(active_occ),
+            )
+        else:
+            auditor.skip(
+                "active_occ_hist_trades_end_now",
+                "historical_option_quotes",
+                "/v1beta1/options/trades",
+                {"symbols": active_occ, "start": d_7d, "limit": 5},
+            )
         ot_p1_rec, ot_p1_json = auditor.get(
             "active_occ_hist_trades_end_minus25m",
             "historical_option_quotes",
@@ -878,13 +1144,21 @@ def main() -> int:
             {"symbols": active_occ, "start": d_7d, "end": hist_opt_end, "limit": 5},
             sample_transform=summarize_option_trades(active_occ),
         )
-        auditor.get(
-            "active_occ_hist_trades_opra",
-            "historical_option_quotes",
-            "/v1beta1/options/trades",
-            {"symbols": active_occ, "start": d_7d, "end": hist_opt_end, "feed": "opra", "limit": 5},
-            sample_transform=summarize_option_trades(active_occ),
-        )
+        if run_opra_realtime:
+            auditor.get(
+                "active_occ_hist_trades_opra",
+                "historical_option_quotes",
+                "/v1beta1/options/trades",
+                {"symbols": active_occ, "start": d_7d, "end": hist_opt_end, "feed": "opra", "limit": 5},
+                sample_transform=summarize_option_trades(active_occ),
+            )
+        else:
+            auditor.skip(
+                "active_occ_hist_trades_opra",
+                "historical_option_quotes",
+                "/v1beta1/options/trades",
+                {"symbols": active_occ, "start": d_7d, "end": hist_opt_end, "feed": "opra", "limit": 5},
+            )
         auditor.get(
             "active_occ_hist_trades_indicative",
             "historical_option_quotes",
@@ -1019,7 +1293,7 @@ def main() -> int:
                 f"expired_{label}_quotes_latest",
                 "expired_contracts",
                 "/v1beta1/options/quotes/latest",
-                {"symbols": sym_atm},
+                {"symbols": sym_atm, "feed": working_opt_feed},
             )
             auditor.get(
                 f"expired_{label}_snapshot_by_sym",
@@ -1147,6 +1421,7 @@ def main() -> int:
         sample_transform=summarize_news,
     )
 
+    tier_summary = evaluate_tier_checks(auditor.results, stock_feed, resolved_options_feed)
     report = redact(
         {
             "audit_meta": {
@@ -1160,9 +1435,13 @@ def main() -> int:
                     "MARKETDATA_PROVIDER": marketdata_provider or "(unset)",
                     "ALPACA_API_KEY_ID": "set",
                     "ALPACA_API_SECRET_KEY": "set",
-                    "ALPACA_FEED": alpaca_feed or "(unset; Go default: iex)",
-                    "OPTIONS_FEED": options_feed or "(unset; Go default: opra)",
+                    "ALPACA_STOCK_FEED": stock_feed,
+                    "ALPACA_OPTIONS_FEED": resolved_options_feed,
+                    "ALPACA_SIP_DELAY_MINUTES": sip_delay_minutes,
+                    "ALPACA_FEED": alpaca_feed or "(unset)",
+                    "OPTIONS_FEED": options_feed or "(unset)",
                 },
+                "tier_summary": tier_summary,
                 "selected_active_occ": active_occ,
                 "expired_specs_tested": [
                     {
@@ -1189,7 +1468,7 @@ def main() -> int:
         print(f"Wrote {len(auditor.results)} redacted probe records to {out_path}")
     else:
         print(rendered)
-    return 0
+    return 0 if tier_summary["passed"] else 1
 
 
 if __name__ == "__main__":

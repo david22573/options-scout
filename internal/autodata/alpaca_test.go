@@ -3,9 +3,11 @@ package autodata
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -446,5 +448,264 @@ func TestPriceCannotBorrowFreshTimestamp(t *testing.T) {
 	}
 	if ch.Entitlement == "VERIFIED" || !ch.Partial || ch.Contracts[0].Bid != 0 {
 		t.Error("missing marker, malformed series or missing side hidden", ch)
+	}
+}
+
+func TestAlpacaDefaultFeedParameterInjection(t *testing.T) {
+	now := time.Date(2026, 7, 6, 14, 30, 0, 0, time.UTC)
+	var mu sync.Mutex
+	seen := make(map[string]string)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen[r.URL.Path] = r.URL.Query().Get("feed")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v2/stocks/SPY/snapshot":
+			_, _ = w.Write([]byte(`{"latestTrade":{"t":"2026-07-06T14:29:00Z","p":600}}`))
+		case "/v2/stocks/bars":
+			_, _ = w.Write([]byte(`{"bars":{"SPY":[{"t":"2026-07-06T14:29:00Z","o":599,"h":601,"l":598,"c":600,"v":100}]}}`))
+		case "/v2/stocks/SPY/quotes/latest":
+			_, _ = w.Write([]byte(`{"quote":{"t":"2026-07-06T14:29:00Z","bp":599.9,"ap":600.1}}`))
+		case "/v2/stocks/SPY/trades/latest":
+			_, _ = w.Write([]byte(`{"trade":{"t":"2026-07-06T14:29:00Z","p":600.0,"s":10}}`))
+		case "/v2/stocks/SPY/bars/latest":
+			_, _ = w.Write([]byte(`{"bar":{"t":"2026-07-06T14:29:00Z","o":599,"h":601,"l":598,"c":600,"v":50}}`))
+		case "/v1beta1/options/snapshots/SPY":
+			_, _ = w.Write([]byte(`{"snapshots":{"SPY260717C00600000":{"latestQuote":{"t":"2026-07-06T14:29:00Z","bp":1.0,"ap":1.1,"bs":5,"as":5}}}}`))
+		case "/v1beta1/options/quotes/latest":
+			_, _ = w.Write([]byte(`{"quotes":{"SPY260717C00600000":{"t":"2026-07-06T14:29:00Z","bp":1.0,"ap":1.1,"bs":5,"as":5,"feed":"indicative"}}}`))
+		case "/v1beta1/options/trades/latest":
+			_, _ = w.Write([]byte(`{"trades":{"SPY260717C00600000":{"t":"2026-07-06T14:29:00Z","p":1.05,"s":2}}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// Empty DataConfig must default to iex + indicative + 16m delay.
+	p := NewAlpacaProviderWithOptions(config.DataConfig{}, AlpacaOptions{
+		DataBaseURL:    srv.URL,
+		TradingBaseURL: "",
+		NowFn:          func() time.Time { return now },
+		RetryDelay:     time.Millisecond,
+	})
+	if p.StockFeed() != "iex" || p.OptionsFeed() != "indicative" || p.SIPDelayMinutes() != 16 {
+		t.Fatalf("unexpected defaults: stock=%q opt=%q delay=%d", p.StockFeed(), p.OptionsFeed(), p.SIPDelayMinutes())
+	}
+
+	ctx := context.Background()
+	if _, err := p.Quote("SPY"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.DailyCandles("SPY", 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.LatestStockQuote(ctx, "SPY"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := p.LatestStockTrade(ctx, "SPY"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.LatestStockBar(ctx, "SPY"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.ChainWithContext(ctx, "SPY"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.LatestOptionQuotes(ctx, []string{"SPY260717C00600000"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.LatestOptionTrades(ctx, []string{"SPY260717C00600000"}); err != nil {
+		t.Fatal(err)
+	}
+
+	wantDefault := map[string]string{
+		"/v2/stocks/SPY/snapshot":        "iex",
+		"/v2/stocks/bars":                "iex",
+		"/v2/stocks/SPY/quotes/latest":   "iex",
+		"/v2/stocks/SPY/trades/latest":   "iex",
+		"/v2/stocks/SPY/bars/latest":     "iex",
+		"/v1beta1/options/snapshots/SPY": "indicative",
+		"/v1beta1/options/quotes/latest": "indicative",
+		"/v1beta1/options/trades/latest": "indicative",
+	}
+	mu.Lock()
+	for path, want := range wantDefault {
+		if got := seen[path]; got != want {
+			t.Errorf("default %s feed = %q, want %q", path, got, want)
+		}
+	}
+	seen = make(map[string]string)
+	mu.Unlock()
+
+	// Verify explicit upgrade overrides pass sip / opra.
+	pUp := NewAlpacaProviderWithOptions(config.DataConfig{AlpacaFeed: "sip", OptionsFeed: "opra"}, AlpacaOptions{
+		DataBaseURL:    srv.URL,
+		TradingBaseURL: "",
+		NowFn:          func() time.Time { return now },
+		RetryDelay:     time.Millisecond,
+	})
+	if _, err := pUp.LatestStockQuote(ctx, "SPY"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pUp.LatestOptionQuotes(ctx, []string{"SPY260717C00600000"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pUp.LatestOptionTrades(ctx, []string{"SPY260717C00600000"}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if seen["/v2/stocks/SPY/quotes/latest"] != "sip" {
+		t.Errorf("override stock feed = %q, want sip", seen["/v2/stocks/SPY/quotes/latest"])
+	}
+	if seen["/v1beta1/options/quotes/latest"] != "opra" || seen["/v1beta1/options/trades/latest"] != "opra" {
+		t.Errorf("override option feeds = %+v", seen)
+	}
+}
+
+func TestAlpacaClampEndAndHistoricalEndpoints(t *testing.T) {
+	now := time.Date(2026, 7, 6, 15, 0, 0, 0, time.UTC)
+	cutoff16 := now.Add(-16 * time.Minute)
+	older := now.Add(-2 * time.Hour)
+
+	p := NewAlpacaProviderWithOptions(config.DataConfig{}, AlpacaOptions{
+		NowFn: func() time.Time { return now },
+	})
+	if got := p.clampEnd(time.Time{}); !got.Equal(cutoff16) {
+		t.Fatalf("clampEnd(zero) = %v, want %v", got, cutoff16)
+	}
+	if got := p.clampEnd(now.Add(10 * time.Minute)); !got.Equal(cutoff16) {
+		t.Fatalf("clampEnd(future) = %v, want %v", got, cutoff16)
+	}
+	if got := p.clampEnd(now.Add(-5 * time.Minute)); !got.Equal(cutoff16) {
+		t.Fatalf("clampEnd(within delay) = %v, want %v", got, cutoff16)
+	}
+	if got := p.clampEnd(older); !got.Equal(older) {
+		t.Fatalf("clampEnd(older) = %v, want %v", got, older)
+	}
+
+	pZero := NewAlpacaProviderWithOptions(config.DataConfig{SIPDelayMinutes: 0, SIPDelaySet: true}, AlpacaOptions{
+		NowFn: func() time.Time { return now },
+	})
+	if got := pZero.clampEnd(now.Add(-5 * time.Minute)); !got.Equal(now.Add(-5 * time.Minute)) {
+		t.Fatalf("clampEnd with explicit 0 delay = %v, want %v", got, now.Add(-5*time.Minute))
+	}
+
+	type reqInfo struct {
+		end     string
+		hasFeed bool
+		feed    string
+	}
+	var mu sync.Mutex
+	reqs := make(map[string]reqInfo)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		mu.Lock()
+		reqs[r.URL.Path] = reqInfo{end: q.Get("end"), hasFeed: q.Has("feed"), feed: q.Get("feed")}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v2/stocks/bars":
+			_, _ = w.Write([]byte(`{"bars":{"SPY":[]}}`))
+		case "/v1beta1/options/bars":
+			_, _ = w.Write([]byte(`{"bars":{"SPY260717C00600000":[]}}`))
+		case "/v1beta1/options/trades":
+			_, _ = w.Write([]byte(`{"trades":{"SPY260717C00600000":[]}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	pBasic := NewAlpacaProviderWithOptions(config.DataConfig{}, AlpacaOptions{
+		DataBaseURL: srv.URL,
+		NowFn:       func() time.Time { return now },
+	})
+	ctx := context.Background()
+	wantEnd := cutoff16.Format(time.RFC3339)
+
+	if _, err := pBasic.StockBars(ctx, "SPY", "1Day", now.Add(-24*time.Hour), now, 10, "sip"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pBasic.OptionBars(ctx, []string{"SPY260717C00600000"}, "1Day", now.Add(-24*time.Hour), now, 10); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pBasic.OptionTrades(ctx, []string{"SPY260717C00600000"}, now.Add(-24*time.Hour), now, 10); err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	if got := reqs["/v2/stocks/bars"]; got.feed != "sip" || got.end != wantEnd {
+		t.Errorf("StockBars(sip) = %+v, want feed=sip end=%s", got, wantEnd)
+	}
+	if got := reqs["/v1beta1/options/bars"]; got.hasFeed || got.end != wantEnd {
+		t.Errorf("OptionBars(indicative) = %+v, want no feed and end=%s", got, wantEnd)
+	}
+	if got := reqs["/v1beta1/options/trades"]; got.hasFeed || got.end != wantEnd {
+		t.Errorf("OptionTrades(indicative) = %+v, want no feed and end=%s", got, wantEnd)
+	}
+	reqs = make(map[string]reqInfo)
+	mu.Unlock()
+
+	// When upgraded to opra, historical options requests must not clamp end.
+	pOpra := NewAlpacaProviderWithOptions(config.DataConfig{OptionsFeed: "opra"}, AlpacaOptions{
+		DataBaseURL: srv.URL,
+		NowFn:       func() time.Time { return now },
+	})
+	if _, err := pOpra.OptionBars(ctx, []string{"SPY260717C00600000"}, "1Day", now.Add(-24*time.Hour), now, 10); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if got := reqs["/v1beta1/options/bars"]; got.hasFeed || got.end != now.Format(time.RFC3339) {
+		t.Errorf("OptionBars(opra) = %+v, want no feed and unclamped end=%s", got, now.Format(time.RFC3339))
+	}
+}
+
+func TestAlpacaStreamURLsAndBasicCapGuards(t *testing.T) {
+	pBasic := NewAlpacaProvider(config.DataConfig{})
+	if got := pBasic.StockStreamURL(); got != "wss://stream.data.alpaca.markets/v2/iex" {
+		t.Fatalf("StockStreamURL = %q", got)
+	}
+	if got := pBasic.OptionsStreamURL(); got != "wss://stream.data.alpaca.markets/v1beta1/indicative" {
+		t.Fatalf("OptionsStreamURL = %q", got)
+	}
+	if AlpacaOptionsMsgpackMIME != "application/msgpack" {
+		t.Fatalf("AlpacaOptionsMsgpackMIME = %q", AlpacaOptionsMsgpackMIME)
+	}
+
+	makeSlice := func(prefix string, n int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = fmt.Sprintf("%s%03d", prefix, i)
+		}
+		return out
+	}
+
+	if err := pBasic.ValidateStreamSubscriptions(makeSlice("S", 30), makeSlice("O", 200)); err != nil {
+		t.Fatalf("expected Basic boundary (30/200) to pass, got %v", err)
+	}
+	if err := pBasic.ValidateStreamSubscriptions(makeSlice("S", 31), nil); err == nil {
+		t.Fatal("expected error for 31 stock symbols on iex")
+	}
+	if err := pBasic.ValidateStreamSubscriptions(nil, makeSlice("O", 201)); err == nil {
+		t.Fatal("expected error for 201 option contracts on indicative")
+	}
+	if err := pBasic.ValidateStreamSubscriptions(nil, []string{"*"}); err == nil {
+		t.Fatal("expected wildcard option contract to be rejected")
+	}
+
+	pUp := NewAlpacaProvider(config.DataConfig{AlpacaFeed: "sip", OptionsFeed: "opra"})
+	if got := pUp.StockStreamURL(); got != "wss://stream.data.alpaca.markets/v2/sip" {
+		t.Fatalf("upgraded StockStreamURL = %q", got)
+	}
+	if got := pUp.OptionsStreamURL(); got != "wss://stream.data.alpaca.markets/v1beta1/opra" {
+		t.Fatalf("upgraded OptionsStreamURL = %q", got)
+	}
+	if err := pUp.ValidateStreamSubscriptions(makeSlice("S", 31), makeSlice("O", 201)); err != nil {
+		t.Fatalf("expected upgraded sip/opra to allow > Basic caps, got %v", err)
 	}
 }

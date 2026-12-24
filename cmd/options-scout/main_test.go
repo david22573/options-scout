@@ -45,8 +45,16 @@ func TestEnvCheckMasksCredentials(t *testing.T) {
 	if strings.Contains(output, "actual-key") || strings.Contains(output, "actual-secret") {
 		t.Fatalf("env-check leaked secret: %s", output)
 	}
-	if !strings.Contains(output, "ALPACA_API_KEY_ID: set") || !strings.Contains(output, "ALPACA_API_SECRET_KEY: set") {
-		t.Fatalf("env-check missing redacted status: %s", output)
+	for _, want := range []string{
+		"ALPACA_API_KEY_ID: set",
+		"ALPACA_API_SECRET_KEY: set",
+		"ALPACA_STOCK_FEED: iex",
+		"ALPACA_OPTIONS_FEED: indicative",
+		"ALPACA_SIP_DELAY_MINUTES: 16",
+	} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("env-check missing %q in output:\n%s", want, output)
+		}
 	}
 }
 

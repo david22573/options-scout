@@ -25,14 +25,55 @@ Top-level provenance strings must all be non-empty and independently auditable: 
 | `Actions` | `Kind` in ordinary/split/special/reorganization/deliverable, `Effective` date, `Published` nanosecond clock. Future declarations are never used for selection; ordinary cash distributions remain in raw prices. |
 | Synchronization | Min/max of event clocks and of receipt clocks across stock, call and put each ≤ 1 second. |
 
-`Run` requires the fixed window plus runoff only (evaluation: sessions 777–1281 plus ≤16 runoff; confirmation: 1297–1549 plus runoff and a separately authorized, internally verified prior evaluation ledger). Historical runs require the exact sealed signal ledger and refuse revised signals. Reports return `WAIT`, `DATA_ACCESS_BLOCKED` and null coverage/metrics until a genuine eligible archive exists.
+`Run` requires the fixed window plus runoff only (evaluation: sessions 778–1281 plus ≤16 runoff; confirmation: sessions 1298–1549 plus runoff and a separately authorized, internally verified prior evaluation ledger). Historical runs require the exact sealed signal ledger and refuse revised signals. Reports return `WAIT`, `DATA_ACCESS_BLOCKED` and null coverage/metrics until a genuine eligible archive exists.
+
+## Impact of one missing stock observation (v1 unchanged)
+
+A single absent SPY midpoint at session 850 defeats the evaluation window under otherwise clean synthetic inputs. `TestGapPropagation` measures the frozen mechanics:
+
+| Case | Missing regimes | Evaluation forecasts | Paired / 504 | Paired coverage | Non-overlapping | Gates / status |
+|---|---|---:|---:|---:|---:|---|
+| Stock midpoint absent at session 850 | sessions 851–1123 (273), recover at 1124 | 230 | 229 | 45.4% | 22 | fails ≥80% paired coverage → `INCONCLUSIVE` |
+| Option-only quote absent at session 850 | none | 503 | 503 | 99.8% | 46 | gates pass → `NO_DEMONSTRATED_IMPROVEMENT` (synthetic flat data) |
+
+The stock gap kills HV for 21 subsequent sessions and regimes for the next 252 trailing-HV checks; one forecast also loses its maturity outcome because the 14-day expiry lands on the gap. Option gaps affect only their own forecast and label. This follows the freeze, which forbids imputation or window widening. Real collection must therefore demonstrate near-continuous SPY coverage before budgeting years of data.
+
+## Source record → normalized archive mapping and blocked dependencies
+
+`Import` accepts only the normalized shape; a raw vendor response is not an archive. Each mapping below must be audited externally and is **BLOCKED** until evidence exists.
+
+| Source record/field | Normalized target | Requirement and current status |
+|---|---|---|
+| OPRA.PILLAR `cmbp-1` quote message: instrument id, bid/ask px and size, quote condition, source event and capture timestamps, source sequence | `Update`: `Feed="OPRA"`, `Kind="quote"`, `Instrument`, `Bid`, `Ask`, `BidSize`, `AskSize`, `Condition`, `Event`, `Receipt`, `Sequence`, `Verified` | Actual consolidated quote changes only; `Event` = OPRA block time, `Receipt` = capture/receipt time; both in [T−5s, T), `Event ≤ Receipt`; map venue quote conditions explicitly to `firm_regular`; unsupported/ambiguous condition → **BLOCKED**, reject row. |
+| OPRA.PILLAR `cmbp-1` trades | `Kind="trade"` entries retained in sequence | Never refreshes a quote; still consumes sequence and must be verified. Dropped trades that leave a sequence gap reject the state → gap. Sequence scope mapping is **BLOCKED** pending vendor sequence documentation. |
+| `cbbo-1m` / `cbbo-1s` / `tcbbo` interval snapshots | none | **BLOCKED**: interval end in `ts_recv`, last trade in `ts_event`; cannot prove last quote update, receipt before T, sequence continuity or conditions. Harness rejects `OptionSchema` other than `opra_cbbo_updates`. |
+| OPRA.PILLAR daily `definition` / instrument reference: raw symbol, underlying, root, expiry, strike, right, style, settlement, deliverables, multiplier, adjustment flags, change type, availability timestamp, sequence | `Definition`: `ID`, `Expiry`, `StrikeMilli`, `Right`, `Underlying`, `Root`, `Style`, `Settlement`, `Deliverable`, `Multiplier`, `Change`, `Available`, `Sequence`, `Verified`, `Adjusted` | Point-in-time daily inventory (`InventoryComplete`). Expiry from printed civil date, not UTC midnight interpretation; strike from exact decimal; only standard `100 SPY` American physical unadjusted terms; add/replace/delete sequence complete. Missing deliverables, ambiguous identity, adjusted terms or incomplete history → **BLOCKED**; affected series excluded. |
+| OPRA status/halt feed | `Session.Halted`, `Session.Verified`, `Session.FullJoint` | Full joint scheduled session only; unscheduled closures/halts must be demonstrated per date. Missing status coverage → **BLOCKED** (session marked a gap, not silently accepted). |
+| SIP/NBBO stock updates (e.g. Alpaca historical stock quotes): quote timestamp, availability clock, bid/ask/size, condition, sequence, entitlement | `Stock`: `Feed="SIP"`, `Kind="quote"`, `Instrument="SPY"`, prices/sizes, `Condition`, `Event`, `Receipt`, `Sequence`, `Verified` | Raw unadjusted consolidated SIP midpoint with explicit entitlement and firm-regular condition. Independent availability/receipt clock and full quote-condition mapping are **BLOCKED**; a trade or bar timestamp, IEX, or adjusted close is unsupported. |
+| Exchange calendar: session dates, early closes, full-day closures, DST, dated revisions | `Session.Date`, `Close`, `Revision`, `FullJoint`, `CalendarAvailable`; `Archive.ClosedWeekdays`, `Archive.Calendar` | Versioned America/New_York calendar, revision availability strictly before decision cutoff. Cached Alpaca calendar ends 2026-12-31 and is insufficient for 2027+; dated 2027 revision coverage → **BLOCKED**. |
+| OCC notices, issuer dividends/splits/special distributions/deliverable changes | `Action`: `Effective`, `Kind`, `Published`; `Archive.Actions`, `ActionAudit` | Only declarations with `Published < cutoff` may affect eligibility; unit-changing events exclude affected horizons; ordinary cash distributions remain in raw prices. Dated complete notice history → **BLOCKED**. |
+| Provider/vendor sequence and capture completeness | `Update.Sequence`, `ClockAudit`, `CoverageAudit` | Code requires per-instrument contiguous `+1` sequence in the normalized stream (first positive, no gaps), but a local counter alone cannot prove no provider updates were omitted or filtered. Provider sequence scope, gap policy and capture completeness audit → **BLOCKED**; unproven mappings reject the archive. |
+| Rights/licensing, price basis, schema names, vintage and audit references | `Rights`, `PriceBasis`, `StockSchema`, `OptionSchema`, `Vintage`, `Origin`, `*Audit` strings | Non-empty audit strings are only declarations, not authentication. OPRA/SIP retention, derived-output and non-display rights → **BLOCKED** pending written confirmation. |
+
+### External controls for pre-outcome recording and one-time confirmation
+
+* `Record` emits the last decision signal for a prefix ending on a grid session; `prepare` rejects historical sessions whose cutoff is not yet past `now`. It proves the signal derives from the supplied prefix, but a prefix that already elapsed can be replayed later. True pre-outcome capture therefore depends on an externally trusted clock or an independently retained, timestamped ledger; local file times are not sufficient proof.
+* `Run` for historical archives requires the exact canonical JSON-lines forecast ledger and fails on any byte difference. That proves reproducibility against the retained forecast, not when the file was created.
+* Confirmation requires `--confirmation`, a non-empty `--authorization` reference, and a prior evaluation report that passes structural checks and is recomputed from the archive's evaluation prefix (`verifyPrior`). The authorization string is an operational record, not a cryptographic grant; one-time use, embargo compliance and no peeking remain procedural controls backed by an independent custodian and audit log.
+* Synthetic runs never publish metrics; historical archives must carry the frozen protocol digest and source audits. `Run` refuses shortened or extended study windows beyond the fixed window plus runoff.
+
+## Archive size bound and import ceiling
+
+`TestSyntheticArchiveWithinLimit` encodes the minimal complete 1,297-session synthetic fixture (three instruments/updates per session, two standard definitions) and measures **1,888,812 bytes**, about **1,456 bytes per session**. At that fixture density the 100,000,000-byte import limit holds roughly 68,000 sessions; real OPRA/SIP updates, audit metadata and multiple updates per clock will be larger. `Import` enforces the cap before decoding, rejects duplicate keys (case-insensitive) and unknown fields, and rejects trailing content. Normalized archive size must be measured on the actual acquisition before assuming it fits; the pilot's separate planner archive is not the archive format.
 
 ## Reproducible preflight and cost estimation
 
 `scripts/phase4_pilot.py` is dry-run by default. It plans a bounded 20-session pilot (weekdays 2026-10-01 through 2026-10-28, 100 slices: daily OPRA definitions/status, two-leg cmbp-1 [T−5s,T) when audited OSI pairs are supplied, and SIP definition/status/cmbp-1 windows including the runoff date). It reports the 100,000,000-byte cap, `acquisition_enabled: false`, and never calls `timeseries.get_range`. With `--estimate` it uses `DATABENTO_API_KEY` only for metadata endpoints (`list_schemas`, `get_dataset_range`, `list_unit_prices`, `get_billable_size`, `get_cost`) and stops with `DATA_ACCESS_BLOCKED` when the key is missing; no data is downloaded.
 
+The report's `completeness` block separates inventory slices, stock slices and runoff dates, supplied/missing option-pair sessions, maturity expiry coverage, warnings, unpriced dependencies and priced-versus-estimated slice counts. `slice_estimate_complete` is true only when every planned slice is priced error-free, no warning was returned, and all 20 option pairs were supplied; `total_usd` is populated only then. Even a complete slice estimate sets `study_estimate_complete: false` because unpriced dependencies remain (calendar revisions, OCC actions, clock/sequence audit, licensing, prospective history). Partial subtotals are reported as `priced_slices_usd` and never as a complete estimate.
+
 ```sh
-python3 scripts/test_phase4_pilot.py
+python3 -m unittest discover -s scripts -p 'test_phase4_pilot.py' -v
 python3 scripts/phase4_pilot.py                        # dry run, no key needed
 python3 scripts/phase4_pilot.py --pairs pairs.json     # audited {"YYYY-MM-DD": ["SPY   ...C...", "SPY   ...P..."]}
 python3 scripts/phase4_pilot.py --estimate             # metadata-only; needs separate authorization + key

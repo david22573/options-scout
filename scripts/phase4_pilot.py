@@ -21,6 +21,11 @@ DAYS = [START + dt.timedelta(i) for i in range(28)
 CATALOG = ("list_schemas", "get_dataset_range", "list_unit_prices")
 ESTIMATE = ("get_billable_size", "get_cost")
 CAP = 100_000_000
+UNPRICED = ["calendar revisions and emergency closures",
+            "OCC terms, corporate actions and declarations",
+            "sequence, loss, conditions and clock audit",
+            "entitlements, licensing, retention and taxes",
+            "prospective 777-session history and later study grid"]
 
 
 def utc(t):
@@ -44,7 +49,8 @@ def plan(pairs):
     if not isinstance(pairs, dict) or set(pairs) - {str(d) for d in DAYS}:
         raise ValueError("outside pilot")
     stock = set(DAYS)
-    rows, missing = [], []
+    rows, missing, expiries = [], [], []
+    counts = {"inventory": 0, "stock": 0, "pairs": 0}
 
     def add(dataset, schema, symbols, day, role):
         start = dt.datetime.combine(day, dt.time(), UTC)
@@ -60,23 +66,43 @@ def plan(pairs):
     for day in DAYS:
         for schema in ("definition", "status"):
             add(OPRA, schema, "SPY.OPT", day, "inventory_and_halts")
+            counts["inventory"] += 1
         if str(day) not in pairs:
             missing.append(str(day))
             continue
         symbols = pairs[str(day)]
-        stock.add(pair(symbols, day))
+        expiry = pair(symbols, day)
+        expiries.append(expiry.isoformat())
+        stock.add(expiry)
         add(OPRA, "cmbp-1", ",".join(symbols), day, "atm_pair")
+        counts["pairs"] += 1
     for day in sorted(stock):
         for schema in ("definition", "status", "cmbp-1"):
             add(SIP, schema, "SPY", day, "stock" if day in DAYS else "runoff_estimate_only")
+            counts["stock"] += 1
+    completeness = {
+        "inventory": {"sessions": len(DAYS), "slices": counts["inventory"],
+                      "complete_plan": True},
+        "stock": {"sessions": len(DAYS),
+                  "runoff_dates": sorted(d.isoformat() for d in stock - set(DAYS)),
+                  "slices": counts["stock"], "complete_plan": True},
+        "option_pairs": {"sessions_provided": len(pairs),
+                         "sessions_missing": list(missing),
+                         "complete": not missing},
+        "maturity": {"sessions_with_expiry": len(expiries),
+                     "distinct_expiries": sorted(set(expiries)),
+                     "complete": not missing},
+        "warnings": [],
+        "unpriced_dependencies": list(UNPRICED),
+        "estimated_slices": 0,
+        "priced_slices": 0,
+        "slice_estimate_complete": False,
+        "study_estimate_complete": False,
+    }
     return dict(status="DRY_RUN", decision="WAIT", sessions=len(DAYS),
                 storage_cap_bytes=CAP, acquisition_enabled=False, total_usd=None,
-                missing_atm_and_maturity=missing, catalog={}, slices=rows,
-                unpriced=["calendar revisions and emergency closures",
-                          "OCC terms, corporate actions and declarations",
-                          "sequence, loss, conditions and clock audit",
-                          "entitlements, licensing, retention and taxes",
-                          "prospective 777-session history and later study grid"])
+                missing_atm_and_maturity=missing, completeness=completeness,
+                catalog={}, slices=rows, unpriced=list(UNPRICED))
 
 
 def metadata(method, params, key):
@@ -134,7 +160,7 @@ def estimate(report, key, request=metadata):
             value, warning = request(method, {"dataset": dataset}, key)
             catalog[method] = value
             if warning:
-                raise RuntimeError("catalog warning")
+                report["completeness"]["warnings"].append(f"{dataset}:{method}")
     for row in report["slices"]:
         query = row["query"]
         catalog = report["catalog"][query["dataset"]]
@@ -152,15 +178,25 @@ def estimate(report, key, request=metadata):
             row[field] = value
             if warning:
                 row["warning"] = True
+                report["completeness"]["warnings"].append(f"{query['schema']}:{method}")
     report["status"] = "METADATA_ONLY"
-    if not any(row["usd"] is not None for row in report["slices"]):
+    rows = report["slices"]
+    priced = [row for row in rows if row["usd"] is not None]
+    completeness = report["completeness"]
+    completeness["estimated_slices"] = len(rows)
+    completeness["priced_slices"] = len(priced)
+    completeness["slice_estimate_complete"] = (
+        len(priced) == len(rows) and not completeness["warnings"]
+        and not any("error" in row for row in rows)
+        and completeness["option_pairs"]["complete"])
+    if not priced:
         report["status"] = "DATA_ACCESS_BLOCKED"
         report["error"] = "no eligible metadata slices"
         return
-    report["priced_slices_usd"] = math.fsum(
-        row["usd"] for row in report["slices"] if row["usd"] is not None)
-    report["priced_slices_bytes"] = sum(
-        row["billable_bytes"] or 0 for row in report["slices"])
+    report["priced_slices_usd"] = math.fsum(row["usd"] for row in priced)
+    report["priced_slices_bytes"] = sum(row["billable_bytes"] or 0 for row in rows)
+    if completeness["slice_estimate_complete"]:
+        report["total_usd"] = report["priced_slices_usd"]
 
 
 def main():

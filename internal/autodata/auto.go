@@ -245,7 +245,17 @@ func BuildAutoPacket(provider Provider, cfg *config.Config, in BuildInput) (Buil
 		chain.UnderlyingLast = quote.Last
 	}
 
-	evals, candidates, candidateReasons := evaluateAllVerticals(chain, quote.Last, in, cfg, now, result.Readiness.Clock.NextCloseTime, provider.Name())
+	// Option snapshots are fetched across paginated requests that can take tens of seconds.
+	// For live scans without a pinned as-of, evaluate quote timestamps against the current
+	// provider clock (after the chain fetch) so freshly fetched quotes are not misclassified
+	// as FUTURE_OPTION_QUOTE. Explicit as-of (replay/backtest) stays pinned.
+	evalAsOf := now
+	if in.AsOf.IsZero() && provider != nil {
+		if clock, cerr := provider.MarketClock(); cerr == nil && clock != nil && clock.Timestamp.After(evalAsOf) {
+			evalAsOf = clock.Timestamp
+		}
+	}
+	evals, candidates, candidateReasons := evaluateAllVerticals(chain, quote.Last, in, cfg, evalAsOf, result.Readiness.Clock.NextCloseTime, provider.Name())
 	result.Evaluations = evals
 	result.ReasonCodes = append(result.ReasonCodes, candidateReasons...)
 	result.Packet.OptionCandidates = candidates

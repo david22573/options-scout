@@ -289,6 +289,15 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 
 	rp, isReplay := opts.Provider.(*replay.ReplayProvider)
 
+	// For live scans without an explicit --as-of, let BuildAutoPacket resolve the provider
+	// clock per symbol (quote/chain timestamps advance during a long scan; pinning the
+	// scan-start time here misclassifies fresh data as FUTURE_OPTION_QUOTE / INCOMPLETE).
+	// Replay and explicit --as-of scans stay pinned to the resolved as-of.
+	buildAsOf := asOf
+	if opts.AsOf.IsZero() && !isReplay {
+		buildAsOf = time.Time{}
+	}
+
 	for idx, sym := range symbols {
 		wg.Add(1)
 		go func(i int, symbol string) {
@@ -311,7 +320,7 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 				MaxRisk:      cfg.Account.MaxRiskPerTrade,
 				DTEMin:       dteMin,
 				DTEMax:       dteMax,
-				AsOf:         asOf,
+				AsOf:         buildAsOf,
 				Direction:    dir,
 				TopN:         0, // Never truncate before final evaluation/sorting!
 				StrictQuotes: opts.StrictQuotes,

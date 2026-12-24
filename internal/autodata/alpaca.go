@@ -224,6 +224,57 @@ func (p *AlpacaProvider) IntradayCandles(symbol, resolution string, count int) (
 	return p.bars(symbol, normalizeTimeframe(resolution), count)
 }
 
+// ChainFilter bounds option chain snapshot pagination to an exchange-local expiration date window.
+type ChainFilter struct {
+	ExpirationDateGTE string `json:"expiration_date_gte,omitempty"` // YYYY-MM-DD
+	ExpirationDateLTE string `json:"expiration_date_lte,omitempty"` // YYYY-MM-DD
+}
+
+// Validate checks that any configured filter dates are valid YYYY-MM-DD values and ordered.
+func (f ChainFilter) Validate() error {
+	gte := strings.TrimSpace(f.ExpirationDateGTE)
+	lte := strings.TrimSpace(f.ExpirationDateLTE)
+	var gteTime, lteTime time.Time
+	if gte != "" {
+		t, err := time.Parse("2006-01-02", gte)
+		if err != nil {
+			return fmt.Errorf("alpaca chain filter: invalid expiration_date_gte %q", gte)
+		}
+		gteTime = t
+	}
+	if lte != "" {
+		t, err := time.Parse("2006-01-02", lte)
+		if err != nil {
+			return fmt.Errorf("alpaca chain filter: invalid expiration_date_lte %q", lte)
+		}
+		lteTime = t
+	}
+	if !gteTime.IsZero() && !lteTime.IsZero() && gteTime.After(lteTime) {
+		return fmt.Errorf("alpaca chain filter: expiration_date_gte %q is after expiration_date_lte %q", gte, lte)
+	}
+	return nil
+}
+
+// ChainFilterForDTE builds an exact exchange-local calendar expiration window matching optionsdata.CalendarDTE.
+func ChainFilterForDTE(asOf time.Time, dteMin, dteMax int) ChainFilter {
+	if asOf.IsZero() {
+		return ChainFilter{}
+	}
+	a := asOf.In(optionsdata.ExchangeLocation())
+	base := time.Date(a.Year(), a.Month(), a.Day(), 0, 0, 0, 0, time.UTC)
+	minDays := dteMin
+	if minDays < 0 {
+		minDays = 0
+	}
+	f := ChainFilter{
+		ExpirationDateGTE: base.AddDate(0, 0, minDays).Format("2006-01-02"),
+	}
+	if dteMax > 0 {
+		f.ExpirationDateLTE = base.AddDate(0, 0, dteMax).Format("2006-01-02")
+	}
+	return f
+}
+
 func (p *AlpacaProvider) Chain(symbol string) (*optionsdata.Chain, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
@@ -233,7 +284,22 @@ func (p *AlpacaProvider) Chain(symbol string) (*optionsdata.Chain, error) {
 // ChainWithContext fetches the full paginated option snapshot chain with bounded retries,
 // repeated-token protection, deduplication, and explicit partial-data reporting.
 func (p *AlpacaProvider) ChainWithContext(ctx context.Context, symbol string) (*optionsdata.Chain, error) {
-	return p.snapshotChain(ctx, symbol, false)
+	return p.snapshotChain(ctx, symbol, false, ChainFilter{})
+}
+
+// ChainFiltered fetches a paginated option snapshot chain bounded by filter expiration dates.
+func (p *AlpacaProvider) ChainFiltered(symbol string, filter ChainFilter) (*optionsdata.Chain, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	return p.ChainWithContextFiltered(ctx, symbol, filter)
+}
+
+// ChainWithContextFiltered fetches a paginated option snapshot chain bounded by filter expiration dates.
+func (p *AlpacaProvider) ChainWithContextFiltered(ctx context.Context, symbol string, filter ChainFilter) (*optionsdata.Chain, error) {
+	if err := filter.Validate(); err != nil {
+		return nil, err
+	}
+	return p.snapshotChain(ctx, symbol, false, filter)
 }
 
 // Observe uses only market data GETs. Never contact the trading host for
@@ -245,11 +311,11 @@ func (p *AlpacaProvider) Observe(ctx context.Context, symbol string) (*marketdat
 		return nil, nil, err
 	}
 	q := &marketdata.Quote{Symbol: symbol, Last: payload.LatestTrade.Price, Timestamp: parseTimestamp(payload.LatestTrade.Timestamp), Bid: payload.LatestQuote.BidPrice, Ask: payload.LatestQuote.AskPrice}
-	chain, err := p.snapshotChain(ctx, symbol, true)
+	chain, err := p.snapshotChain(ctx, symbol, true, ChainFilter{})
 	return q, chain, err
 }
 
-func (p *AlpacaProvider) snapshotChain(ctx context.Context, symbol string, observationOnly bool) (*optionsdata.Chain, error) {
+func (p *AlpacaProvider) snapshotChain(ctx context.Context, symbol string, observationOnly bool, filter ChainFilter) (*optionsdata.Chain, error) {
 	sym := strings.ToUpper(strings.TrimSpace(symbol))
 	path := fmt.Sprintf("/v1beta1/options/snapshots/%s", url.PathEscape(sym))
 	asOf := p.nowFn()
@@ -271,6 +337,13 @@ func (p *AlpacaProvider) snapshotChain(ctx context.Context, symbol string, obser
 			date := asOf.In(optionsdata.ExchangeLocation())
 			q.Set("expiration_date_gte", date.AddDate(0, 0, 1).Format(time.DateOnly))
 			q.Set("expiration_date_lte", date.AddDate(0, 0, 21).Format(time.DateOnly))
+		} else {
+			if gte := strings.TrimSpace(filter.ExpirationDateGTE); gte != "" {
+				q.Set("expiration_date_gte", gte)
+			}
+			if lte := strings.TrimSpace(filter.ExpirationDateLTE); lte != "" {
+				q.Set("expiration_date_lte", lte)
+			}
 		}
 		if pageToken != "" {
 			q.Set("page_token", pageToken)

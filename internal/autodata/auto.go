@@ -17,18 +17,20 @@ import (
 )
 
 type BuildInput struct {
-	Symbol           string
-	MaxRisk          float64
-	DTEMin           int
-	DTEMax           int
-	AsOf             time.Time
-	Direction        string // "both" | "call" | "put"
-	TopN             int    // 0 means keep all evaluated passing candidates
-	StrictQuotes     bool   // require quote timestamps, non-stale, non-skewed, sizes, known volume/OI
-	EarningsKnown    *bool
-	EarningsSoon     bool
-	NextEarningsDate string
-	EventSource      string
+	Symbol               string
+	MaxRisk              float64
+	DTEMin               int
+	DTEMax               int
+	AsOf                 time.Time
+	Direction            string // "both" | "call" | "put"
+	TopN                 int    // 0 means keep all evaluated passing candidates
+	StrictQuotes         bool   // require quote timestamps, non-stale, non-skewed, sizes, known volume/OI
+	EarningsKnown        *bool
+	EarningsSoon         bool
+	NextEarningsDate     string
+	EventSource          string
+	EarningsExempt       bool
+	EarningsExemptReason string
 }
 
 // CandidateEvaluation captures full evaluation telemetry for both passed and rejected spread pairs.
@@ -64,6 +66,7 @@ type BuildResult struct {
 	ChainPartialReason string
 	ChainCoverage      string
 	ChainPagesFetched  int
+	ChainFilter        *ChainFilter
 }
 
 func BuildAutoPacket(provider Provider, cfg *config.Config, in BuildInput) (BuildResult, error) {
@@ -84,7 +87,9 @@ func BuildAutoPacket(provider Provider, cfg *config.Config, in BuildInput) (Buil
 		MajorNews:         "UNKNOWN_NEWS_STATUS",
 		ConfirmationNotes: "UNKNOWN_EARNINGS_STATUS; UNKNOWN_NEWS_STATUS",
 	}
-	if in.EarningsKnown != nil && *in.EarningsKnown {
+	if in.EarningsExempt {
+		setup.ConfirmationNotes = fmt.Sprintf("EARNINGS_EXEMPT (reason=%s source=%s); UNKNOWN_NEWS_STATUS", in.EarningsExemptReason, in.EventSource)
+	} else if in.EarningsKnown != nil && *in.EarningsKnown {
 		if in.EarningsSoon {
 			setup.ConfirmationNotes = fmt.Sprintf("EARNINGS_SOON (%s); UNKNOWN_NEWS_STATUS", in.NextEarningsDate)
 		} else {
@@ -195,7 +200,19 @@ func BuildAutoPacket(provider Provider, cfg *config.Config, in BuildInput) (Buil
 		result.ReasonCodes = append(result.ReasonCodes, "MARKET_CONTEXT_MIXED", "WAIT_FOR_MORNING_CONFIRMATION")
 	}
 
-	chain, err := provider.Chain(symbol)
+	var chain *optionsdata.Chain
+	if fp, ok := provider.(ChainFilterProvider); ok {
+		filter := ChainFilterForDTE(now, in.DTEMin, in.DTEMax)
+		if filter.ExpirationDateGTE != "" || filter.ExpirationDateLTE != "" {
+			fCopy := filter
+			result.ChainFilter = &fCopy
+			chain, err = fp.ChainFiltered(symbol, filter)
+		} else {
+			chain, err = provider.Chain(symbol)
+		}
+	} else {
+		chain, err = provider.Chain(symbol)
+	}
 	if err != nil {
 		result.Fatal = true
 		result.WaitReason = "option chain unavailable"
@@ -565,7 +582,7 @@ func evaluatePair(
 	}
 
 	// 2. Earnings event coverage check.
-	if cfg.Filters.RejectUnmodeledEarnings {
+	if cfg.Filters.RejectUnmodeledEarnings && !in.EarningsExempt {
 		if in.EarningsSoon {
 			reasons = append(reasons, "EARNINGS_EVENT_RISK")
 		} else if in.EarningsKnown == nil || !*in.EarningsKnown {

@@ -136,6 +136,10 @@ func (p *FinnhubProvider) EarningsCoverage(ctx context.Context, symbol string, a
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		// Unwrap *url.Error so request URLs are never included in error messages or logs.
+		if ue, ok := err.(*url.Error); ok && ue.Err != nil {
+			err = ue.Err
+		}
 		return Coverage{}, fmt.Errorf("earnings: finnhub request failed: %w", err)
 	}
 	defer resp.Body.Close()

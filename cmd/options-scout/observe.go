@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/davidmiguel22573/options-scout/internal/autodata"
@@ -16,10 +17,26 @@ import (
 
 func observeCmd() *cobra.Command {
 	var o observe.Options
-	var symbols, cache, fixture string
+	var watchlistPath, symbols, cache, fixture string
 	var live bool
 	cmd := &cobra.Command{Use: "observe", Short: "Bounded research observations from replay or the Alpaca data host", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if strings.TrimSpace(watchlistPath) != "" && cmd.Flags().Changed("symbols") {
+				return fmt.Errorf("--watchlist and --symbols are mutually exclusive")
+			}
+			var resolvedSymbols []string
+			if strings.TrimSpace(watchlistPath) != "" {
+				wl, err := config.LoadWatchlist(strings.TrimSpace(watchlistPath))
+				if err != nil {
+					return err
+				}
+				resolvedSymbols = wl.Symbols
+			} else {
+				resolvedSymbols = config.ParseSymbolCSV(symbols)
+			}
+			if len(resolvedSymbols) == 0 {
+				return fmt.Errorf("specify --watchlist or --symbols")
+			}
 			if live && fixture != "" || !live && fixture == "" && !o.DryRun {
 				return fmt.Errorf("choose --replay-dir or explicit --live")
 			}
@@ -28,7 +45,7 @@ func observeCmd() *cobra.Command {
 				return err
 			}
 			o.Calendar = frame
-			o.Symbols = parseSymbols(symbols)
+			o.Symbols = resolvedSymbols
 			if fixture != "" {
 				rp := replay.NewReplayProvider(fixture, time.Time{})
 				clock, err := rp.MarketClock()
@@ -67,6 +84,7 @@ func observeCmd() *cobra.Command {
 			return json.NewEncoder(cmd.OutOrStdout()).Encode(result)
 		}}
 	f := cmd.Flags()
+	f.StringVar(&watchlistPath, "watchlist", "", "Path to watchlist YAML")
 	f.StringVar(&symbols, "symbols", "SPY,QQQ,IWM,F,PFE,SOFI,NU,T,BAC,INTC", "Comma-separated underlyings")
 	f.StringVar(&cache, "calendar", "data/calendar/alpaca_calendar.json", "Offline session cache")
 	f.StringVar(&fixture, "replay-dir", "", "Single offline replay snapshot with clock.json")

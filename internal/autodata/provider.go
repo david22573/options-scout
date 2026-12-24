@@ -18,6 +18,12 @@ type Provider interface {
 	MarketClock() (*ClockInfo, error)
 }
 
+// ChainFilterProvider is an optional interface implemented by providers that support
+// server-side expiration filtering when fetching option chains.
+type ChainFilterProvider interface {
+	ChainFiltered(symbol string, filter ChainFilter) (*optionsdata.Chain, error)
+}
+
 func NewProvider(cfg *config.Config) (Provider, error) {
 	provider := strings.ToLower(strings.TrimSpace(cfg.Data.Provider))
 	switch provider {

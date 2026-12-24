@@ -1,11 +1,24 @@
 symbols:
-  - SPY
-  - QQQ
-  - IWM
-  - AAPL
-  - MSFT
-  - NVDA
-  - TSLA
-  - AMD
-  - META
-  - AMZN
+  - symbol: SPY
+    asset_class: etf
+    earnings_exempt: true
+  - symbol: QQQ
+    asset_class: etf
+    earnings_exempt: true
+  - symbol: IWM
+    asset_class: etf
+    earnings_exempt: true
+  - symbol: AAPL
+    asset_class: equity
+  - symbol: MSFT
+    asset_class: equity
+  - symbol: NVDA
+    asset_class: equity
+  - symbol: TSLA
+    asset_class: equity
+  - symbol: AMD
+    asset_class: equity
+  - symbol: META
+    asset_class: equity
+  - symbol: AMZN
+    asset_class: equity

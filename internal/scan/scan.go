@@ -26,6 +26,7 @@ const (
 // Options configures a deterministic read-only multi-symbol scan.
 type Options struct {
 	Symbols        []string
+	SymbolMeta     map[string]config.WatchlistEntry
 	Provider       autodata.Provider
 	Cfg            *config.Config
 	ProfileMeta    *config.ProfileMeta
@@ -35,6 +36,7 @@ type Options struct {
 	Concurrency    int
 	SymbolTimeout  time.Duration
 	StrictQuotes   bool
+	Shortlist      bool
 	AccountState   *risk.AccountState
 	ExposureEvents []risk.ExposureEvent
 	Earnings       earnings.Provider
@@ -101,18 +103,21 @@ type ScanCandidate struct {
 
 // SymbolCoverage records completeness and session readiness per requested symbol.
 type SymbolCoverage struct {
-	Symbol             string   `json:"symbol"`
-	Complete           bool     `json:"complete"`
-	ChainCoverage      string   `json:"chain_coverage"`
-	ChainPartial       bool     `json:"chain_partial,omitempty"`
-	ChainPartialReason string   `json:"chain_partial_reason,omitempty"`
-	PacketSHA256       string   `json:"packet_sha256,omitempty"`
-	Session            string   `json:"session"`
-	DataFreshness      string   `json:"data_freshness"`
-	EarningsKnown      bool     `json:"earnings_known"`
-	EarningsSoon       bool     `json:"earnings_soon"`
-	Error              string   `json:"error,omitempty"`
-	ReasonCodes        []string `json:"reason_codes,omitempty"`
+	Symbol               string   `json:"symbol"`
+	AssetClass           string   `json:"asset_class,omitempty"`
+	Complete             bool     `json:"complete"`
+	ChainCoverage        string   `json:"chain_coverage"`
+	ChainPartial         bool     `json:"chain_partial,omitempty"`
+	ChainPartialReason   string   `json:"chain_partial_reason,omitempty"`
+	PacketSHA256         string   `json:"packet_sha256,omitempty"`
+	Session              string   `json:"session"`
+	DataFreshness        string   `json:"data_freshness"`
+	EarningsKnown        bool     `json:"earnings_known"`
+	EarningsSoon         bool     `json:"earnings_soon"`
+	EarningsExempt       bool     `json:"earnings_exempt,omitempty"`
+	EarningsExemptReason string   `json:"earnings_exempt_reason,omitempty"`
+	Error                string   `json:"error,omitempty"`
+	ReasonCodes          []string `json:"reason_codes,omitempty"`
 }
 
 // CoverageSummary discloses partial or missing coverage so no global winner is selected blindly.
@@ -133,25 +138,64 @@ type ScanCounts struct {
 	Rejected            int `json:"rejected"`
 }
 
+// ShortlistCandidate is a Stage 1 non-executable candidate whose only remaining gate is INDICATIVE_QUOTE.
+type ShortlistCandidate struct {
+	Rank                   int      `json:"rank"`
+	Symbol                 string   `json:"symbol"`
+	Strategy               string   `json:"strategy"`
+	SpreadLabel            string   `json:"spread_label"`
+	Expiration             string   `json:"expiration"`
+	DTE                    int      `json:"dte"`
+	LongContractID         string   `json:"long_contract_id"`
+	ShortContractID        string   `json:"short_contract_id"`
+	LongStrike             float64  `json:"long_strike"`
+	ShortStrike            float64  `json:"short_strike"`
+	WidthUSD               float64  `json:"width_usd"`
+	QuoteSource            string   `json:"quote_source"`
+	RequestedFeed          string   `json:"requested_feed,omitempty"`
+	ReturnedFeed           string   `json:"returned_feed,omitempty"`
+	QuoteFeedProvenance    string   `json:"quote_feed_provenance,omitempty"`
+	ConservativeEntryDebit float64  `json:"conservative_entry_debit"`
+	MidpointDebit          float64  `json:"midpoint_debit"`
+	AllInRiskUSD           float64  `json:"all_in_risk_usd"`
+	HeuristicScore         float64  `json:"heuristic_score"`
+	RemainingReasons       []string `json:"remaining_reasons"`
+	Verdict                string   `json:"verdict"`
+	Executable             bool     `json:"executable"`
+	LiveReady              bool     `json:"live_ready"`
+	Stage2Verification     []string `json:"stage2_verification"`
+
+	allInRiskCents            int64
+	combinedSpreadFrictionPct float64
+	longStrikeMilli           int64
+	shortStrikeMilli          int64
+}
+
 // ScanReport is the deterministic, read-only output of options-scout scan.
 type ScanReport struct {
-	AsOf              string                `json:"as_of"`
-	Profile           string                `json:"profile,omitempty"`
-	ProfileDisclaimer string                `json:"profile_disclaimer,omitempty"`
-	Decision          strategies.Decision   `json:"decision"`
-	WaitReason        string                `json:"wait_reason,omitempty"`
-	Direction         string                `json:"direction"`
-	DTEMin            int                   `json:"dte_min"`
-	DTEMax            int                   `json:"dte_max"`
-	MaxRiskPerTrade   float64               `json:"max_risk_per_trade_usd"`
-	PreferredRisk     float64               `json:"preferred_risk_usd,omitempty"`
-	Coverage          CoverageSummary       `json:"coverage"`
-	Counts            ScanCounts            `json:"counts"`
-	Exposure          risk.ExposureSnapshot `json:"exposure_summary"`
-	Qualified         []ScanCandidate       `json:"qualified"`
-	ResearchOnly      []ScanCandidate       `json:"research_only"`
-	Rejected          []ScanCandidate       `json:"rejected"`
-	DataGaps          []string              `json:"data_gaps,omitempty"`
+	AsOf                       string                `json:"as_of"`
+	Profile                    string                `json:"profile,omitempty"`
+	ProfileDisclaimer          string                `json:"profile_disclaimer,omitempty"`
+	Decision                   strategies.Decision   `json:"decision"`
+	WaitReason                 string                `json:"wait_reason,omitempty"`
+	Direction                  string                `json:"direction"`
+	DTEMin                     int                   `json:"dte_min"`
+	DTEMax                     int                   `json:"dte_max"`
+	MaxRiskPerTrade            float64               `json:"max_risk_per_trade_usd"`
+	PreferredRisk              float64               `json:"preferred_risk_usd,omitempty"`
+	ShortlistMode              bool                  `json:"shortlist_mode,omitempty"`
+	Stage                      string                `json:"stage,omitempty"`
+	Executable                 *bool                 `json:"executable,omitempty"`
+	LiveReady                  *bool                 `json:"live_ready,omitempty"`
+	Stage2VerificationRequired bool                  `json:"stage2_verification_required,omitempty"`
+	Shortlist                  []ShortlistCandidate  `json:"shortlist,omitempty"`
+	Coverage                   CoverageSummary       `json:"coverage"`
+	Counts                     ScanCounts            `json:"counts"`
+	Exposure                   risk.ExposureSnapshot `json:"exposure_summary"`
+	Qualified                  []ScanCandidate       `json:"qualified"`
+	ResearchOnly               []ScanCandidate       `json:"research_only"`
+	Rejected                   []ScanCandidate       `json:"rejected"`
+	DataGaps                   []string              `json:"data_gaps,omitempty"`
 }
 
 // Run executes a bounded-concurrency, deterministic, read-only debit spread scan.
@@ -212,6 +256,15 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 		report.Profile = opts.ProfileMeta.Name
 		report.ProfileDisclaimer = opts.ProfileMeta.Disclaimer
 	}
+	if opts.Shortlist {
+		nonExecutable := false
+		nonLiveReady := false
+		report.ShortlistMode = true
+		report.Stage = "STAGE1_SHORTLIST"
+		report.Executable = &nonExecutable
+		report.LiveReady = &nonLiveReady
+		report.Stage2VerificationRequired = true
+	}
 
 	// Enforce account exposure limits BEFORE ranking.
 	exposure := risk.ComputeExposure(opts.AccountState, opts.ExposureEvents, asOf)
@@ -227,6 +280,7 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 	type symResult struct {
 		cov        SymbolCoverage
 		candidates []ScanCandidate
+		shortlist  []ShortlistCandidate
 		dataGaps   []string
 	}
 	results := make([]symResult, len(symbols))
@@ -263,8 +317,24 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 				StrictQuotes: opts.StrictQuotes,
 			}
 
+			metaEntry, hasMeta := lookupSymbolMeta(opts.SymbolMeta, symbol)
+			assetClass := strings.ToLower(strings.TrimSpace(metaEntry.AssetClass))
+			isExempt := hasMeta && metaEntry.IsEarningsExempt()
+			exemptReason := ""
+			if isExempt {
+				exemptReason = metaEntry.EarningsExemptReason()
+			}
+
 			var gaps []string
-			if isReplay {
+			if isExempt {
+				ek := true
+				in.EarningsKnown = &ek
+				in.EventSource = "WATCHLIST_EARNINGS_EXEMPT"
+				in.EarningsSoon = false
+				in.NextEarningsDate = ""
+				in.EarningsExempt = true
+				in.EarningsExemptReason = exemptReason
+			} else if isReplay {
 				if ef, err := rp.EventCoverage(symbol); err == nil && ef != nil {
 					ek := ef.EarningsKnown
 					in.EarningsKnown = &ek
@@ -319,11 +389,14 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 			case <-symCtx.Done():
 				results[i] = symResult{
 					cov: SymbolCoverage{
-						Symbol:        symbol,
-						Complete:      false,
-						ChainCoverage: "TIMEOUT",
-						Error:         symCtx.Err().Error(),
-						ReasonCodes:   []string{"SYMBOL_TIMEOUT"},
+						Symbol:               symbol,
+						AssetClass:           assetClass,
+						Complete:             false,
+						ChainCoverage:        "TIMEOUT",
+						EarningsExempt:       isExempt,
+						EarningsExemptReason: exemptReason,
+						Error:                symCtx.Err().Error(),
+						ReasonCodes:          []string{"SYMBOL_TIMEOUT"},
 					},
 					dataGaps: append(gaps, fmt.Sprintf("%s: symbol scan timed out after %s", symbol, symTimeout)),
 				}
@@ -332,11 +405,14 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 			if err != nil {
 				results[i] = symResult{
 					cov: SymbolCoverage{
-						Symbol:        symbol,
-						Complete:      false,
-						ChainCoverage: "ERROR",
-						Error:         err.Error(),
-						ReasonCodes:   []string{"PROVIDER_ERROR"},
+						Symbol:               symbol,
+						AssetClass:           assetClass,
+						Complete:             false,
+						ChainCoverage:        "ERROR",
+						EarningsExempt:       isExempt,
+						EarningsExemptReason: exemptReason,
+						Error:                err.Error(),
+						ReasonCodes:          []string{"PROVIDER_ERROR"},
 					},
 					dataGaps: gaps,
 				}
@@ -354,31 +430,42 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 
 			complete := built.Readiness.OptionChainsLoaded && !built.ChainPartial && built.Readiness.HasQuote
 			cov := SymbolCoverage{
-				Symbol:             symbol,
-				Complete:           complete,
-				ChainCoverage:      built.ChainCoverage,
-				ChainPartial:       built.ChainPartial,
-				ChainPartialReason: built.ChainPartialReason,
-				PacketSHA256:       packetSHA,
-				Session:            string(built.Readiness.Clock.Session),
-				DataFreshness:      string(built.Readiness.Clock.DataFreshness),
-				EarningsKnown:      in.EarningsKnown != nil && *in.EarningsKnown,
-				EarningsSoon:       in.EarningsSoon,
-				ReasonCodes:        built.ReasonCodes,
+				Symbol:               symbol,
+				AssetClass:           assetClass,
+				Complete:             complete,
+				ChainCoverage:        built.ChainCoverage,
+				ChainPartial:         built.ChainPartial,
+				ChainPartialReason:   built.ChainPartialReason,
+				PacketSHA256:         packetSHA,
+				Session:              string(built.Readiness.Clock.Session),
+				DataFreshness:        string(built.Readiness.Clock.DataFreshness),
+				EarningsKnown:        in.EarningsKnown != nil && *in.EarningsKnown,
+				EarningsSoon:         in.EarningsSoon,
+				EarningsExempt:       isExempt,
+				EarningsExemptReason: exemptReason,
+				ReasonCodes:          built.ReasonCodes,
 			}
 			if built.ChainPartial {
 				gaps = append(gaps, fmt.Sprintf("%s: partial option chain (%s)", symbol, built.ChainPartialReason))
 			}
 
+			earningsPassed := isExempt || !cfg.Filters.RejectUnmodeledEarnings || (in.EarningsKnown != nil && *in.EarningsKnown && !in.EarningsSoon)
+			symbolShortlistEligible := opts.Shortlist && complete && len(sessionBlockedReasons) == 0 && earningsPassed
+
 			var cands []ScanCandidate
+			var shortlist []ShortlistCandidate
 			for _, ev := range built.Evaluations {
 				sc := toScanCandidate(ev, sessionBlockedReasons, built.ChainPartial, exposure, limitCheck)
 				cands = append(cands, sc)
+				if symbolShortlistEligible && isShortlistEligibleEvaluation(ev) {
+					shortlist = append(shortlist, toShortlistCandidate(ev))
+				}
 			}
 
 			results[i] = symResult{
 				cov:        cov,
 				candidates: cands,
+				shortlist:  shortlist,
 				dataGaps:   gaps,
 			}
 		}(idx, sym)
@@ -391,6 +478,7 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 	})
 
 	var allResearch, allRejected, allQualified []ScanCandidate
+	var allShortlist []ShortlistCandidate
 	for _, r := range results {
 		report.Coverage.SymbolsRequested++
 		if r.cov.Complete {
@@ -412,6 +500,9 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 			default:
 				allRejected = append(allRejected, c)
 			}
+		}
+		if opts.Shortlist && len(r.shortlist) > 0 {
+			allShortlist = append(allShortlist, r.shortlist...)
 		}
 	}
 	report.Coverage.Complete = report.Coverage.SymbolsRequested > 0 && report.Coverage.SymbolsIncomplete == 0
@@ -487,6 +578,30 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 	report.Qualified = applyTop(allQualified, opts.TopN)
 	report.ResearchOnly = applyTop(allResearch, opts.TopN)
 	report.Rejected = applyTop(allRejected, opts.TopN)
+
+	if opts.Shortlist && exposure.StateValid && len(allShortlist) > 0 {
+		filteredShortlist := make([]ShortlistCandidate, 0, len(allShortlist))
+		for _, item := range allShortlist {
+			dir := "CALL"
+			if item.Strategy == "PUT_DEBIT_SPREAD" {
+				dir = "PUT"
+			}
+			if err := postCheck.CheckCents(item.allInRiskCents, dir); err != nil {
+				continue
+			}
+			filteredShortlist = append(filteredShortlist, item)
+		}
+		sortShortlistCandidates(filteredShortlist)
+		if opts.TopN > 0 && len(filteredShortlist) > opts.TopN {
+			filteredShortlist = filteredShortlist[:opts.TopN]
+		}
+		for i := range filteredShortlist {
+			filteredShortlist[i].Rank = i + 1
+			filteredShortlist[i].Executable = false
+			filteredShortlist[i].LiveReady = false
+		}
+		report.Shortlist = filteredShortlist
+	}
 
 	// Never promote a trade to qualified without validated out-of-sample forecast evidence.
 	report.Decision = strategies.DecisionWait
@@ -613,6 +728,98 @@ func toScanCandidate(ev autodata.CandidateEvaluation, sessionBlocks []string, ch
 	return sc
 }
 
+func lookupSymbolMeta(meta map[string]config.WatchlistEntry, symbol string) (config.WatchlistEntry, bool) {
+	if len(meta) == 0 {
+		return config.WatchlistEntry{}, false
+	}
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	if e, ok := meta[sym]; ok {
+		return e, true
+	}
+	for k, v := range meta {
+		if strings.ToUpper(strings.TrimSpace(k)) == sym {
+			return v, true
+		}
+	}
+	return config.WatchlistEntry{}, false
+}
+
+func isShortlistEligibleEvaluation(ev autodata.CandidateEvaluation) bool {
+	if ev.Pricing == nil || ev.Passed {
+		return false
+	}
+	if len(ev.Reasons) != 1 || ev.Reasons[0] != "INDICATIVE_QUOTE" {
+		return false
+	}
+	return true
+}
+
+func toShortlistCandidate(ev autodata.CandidateEvaluation) ShortlistCandidate {
+	return ShortlistCandidate{
+		Symbol:                    ev.Symbol,
+		Strategy:                  string(ev.Candidate.StrategyHint),
+		SpreadLabel:               ev.SpreadLabel,
+		Expiration:                ev.Candidate.Expiration,
+		DTE:                       ev.DTE,
+		LongContractID:            ev.LongContractID,
+		ShortContractID:           ev.ShortContractID,
+		LongStrike:                ev.Candidate.LongLegStrike,
+		ShortStrike:               ev.Candidate.ShortLegStrike,
+		WidthUSD:                  ev.Pricing.SpreadWidthUSD,
+		QuoteSource:               ev.QuoteSource,
+		RequestedFeed:             ev.RequestedFeed,
+		ReturnedFeed:              ev.QuoteFeed,
+		QuoteFeedProvenance:       ev.QuoteFeedProvenance,
+		ConservativeEntryDebit:    ev.Pricing.ConservativeEntryDebit,
+		MidpointDebit:             ev.Pricing.MidpointDebit,
+		AllInRiskUSD:              ev.Pricing.AllInRiskUSD,
+		HeuristicScore:            ev.Score,
+		RemainingReasons:          []string{"INDICATIVE_QUOTE"},
+		Verdict:                   "STAGE1_SHORTLIST_ONLY",
+		Executable:                false,
+		LiveReady:                 false,
+		Stage2Verification:        []string{"VERIFY_LIVE_OPRA_QUOTES_AND_SIZES", "VERIFY_ACCOUNT_AND_EXPOSURE"},
+		allInRiskCents:            ev.Pricing.AllInRiskCents,
+		combinedSpreadFrictionPct: ev.Pricing.CombinedSpreadFrictionPct,
+		longStrikeMilli:           ev.LongStrikeMilli,
+		shortStrikeMilli:          ev.ShortStrikeMilli,
+	}
+}
+
+func sortShortlistCandidates(items []ShortlistCandidate) {
+	sort.SliceStable(items, func(i, j int) bool {
+		a, b := items[i], items[j]
+		if a.HeuristicScore != b.HeuristicScore {
+			return a.HeuristicScore > b.HeuristicScore
+		}
+		if a.allInRiskCents != b.allInRiskCents {
+			return a.allInRiskCents < b.allInRiskCents
+		}
+		if a.combinedSpreadFrictionPct != b.combinedSpreadFrictionPct {
+			return a.combinedSpreadFrictionPct < b.combinedSpreadFrictionPct
+		}
+		if a.Symbol != b.Symbol {
+			return a.Symbol < b.Symbol
+		}
+		if a.Expiration != b.Expiration {
+			return a.Expiration < b.Expiration
+		}
+		if a.Strategy != b.Strategy {
+			return a.Strategy < b.Strategy
+		}
+		if a.longStrikeMilli != b.longStrikeMilli {
+			return a.longStrikeMilli < b.longStrikeMilli
+		}
+		if a.shortStrikeMilli != b.shortStrikeMilli {
+			return a.shortStrikeMilli < b.shortStrikeMilli
+		}
+		if a.LongContractID != b.LongContractID {
+			return a.LongContractID < b.LongContractID
+		}
+		return a.ShortContractID < b.ShortContractID
+	})
+}
+
 func sortScanCandidates(items []ScanCandidate) {
 	sort.SliceStable(items, func(i, j int) bool {
 		a, b := items[i], items[j]
@@ -718,6 +925,35 @@ func RenderMarkdown(r ScanReport) string {
 		sb.WriteString("## Qualified Candidates\n\n")
 		for _, c := range r.Qualified {
 			renderCandidateMD(&sb, c)
+		}
+	}
+	if r.ShortlistMode {
+		sb.WriteString("## Stage 1 Shortlist — Non-Executable (Stage 2 Verification Required)\n\n")
+		sb.WriteString("> Shortlist entries are NOT executable (`executable=false`, `live_ready=false`) and require Stage 2 live verification of OPRA quotes, sizes, and account exposure.\n\n")
+		if len(r.Shortlist) == 0 {
+			sb.WriteString("- No indicative-only candidates eligible for Stage 1 shortlist.\n\n")
+		} else {
+			for _, s := range r.Shortlist {
+				returnedFeed := s.ReturnedFeed
+				if returnedFeed == "" {
+					returnedFeed = "unverified"
+				}
+				requestedFeed := s.RequestedFeed
+				if requestedFeed == "" {
+					requestedFeed = "unknown"
+				}
+				provenance := s.QuoteFeedProvenance
+				if provenance == "" {
+					provenance = "UNVERIFIED"
+				}
+				sb.WriteString(fmt.Sprintf("### #%d %s %s (`%s`)\n", s.Rank, s.Symbol, s.SpreadLabel, s.Verdict))
+				sb.WriteString(fmt.Sprintf("- Contracts: Long `%s` / Short `%s` | Exp `%s` (%d DTE)\n", s.LongContractID, s.ShortContractID, s.Expiration, s.DTE))
+				sb.WriteString(fmt.Sprintf("- Status: `executable=%t` | `live_ready=%t` | Remaining reasons: `%s`\n", s.Executable, s.LiveReady, strings.Join(s.RemainingReasons, "`, `")))
+				sb.WriteString(fmt.Sprintf("- Quote source: `%s` | Requested feed: `%s` | Returned feed: `%s` | Provenance: `%s`\n", s.QuoteSource, requestedFeed, returnedFeed, provenance))
+				sb.WriteString(fmt.Sprintf("- Entry debit: `$%s` (conservative) | Midpoint: `$%s` | All-in risk: `$%.2f` | Heuristic score: `%.2f`\n",
+					formatPricePrecision(s.ConservativeEntryDebit), formatPricePrecision(s.MidpointDebit), s.AllInRiskUSD, s.HeuristicScore))
+				sb.WriteString(fmt.Sprintf("- Stage 2 verification required: `%s`\n\n", strings.Join(s.Stage2Verification, "`, `")))
+			}
 		}
 	}
 	if len(r.ResearchOnly) > 0 {

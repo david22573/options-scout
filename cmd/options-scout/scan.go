@@ -37,6 +37,7 @@ func scanCmd() *cobra.Command {
 		concurrency      int
 		timeoutSec       int
 		live             bool
+		shortlist        bool
 		noJournal        bool
 	)
 
@@ -50,17 +51,14 @@ func scanCmd() *cobra.Command {
 				return err
 			}
 
-			var symbols []string
-			if strings.TrimSpace(symbolsRaw) != "" {
-				symbols = parseSymbols(symbolsRaw)
-			} else if strings.TrimSpace(watchlistPath) != "" {
-				wl, err := config.LoadWatchlist(watchlistPath)
-				if err != nil {
-					return err
-				}
-				symbols = wl.Symbols
-			} else {
-				return fmt.Errorf("specify --watchlist or --symbols")
+			wl, err := config.ResolveSymbolSource(watchlistPath, symbolsRaw)
+			if err != nil {
+				return err
+			}
+			symbols := wl.Symbols
+			var symbolMeta map[string]config.WatchlistEntry
+			if strings.TrimSpace(watchlistPath) != "" {
+				symbolMeta = wl.EntryMap()
 			}
 
 			var asOf time.Time
@@ -93,7 +91,7 @@ func scanCmd() *cobra.Command {
 					return err
 				}
 				provider = p
-				earningsProv = earnings.NewFinnhubFromEnv()
+				earningsProv = earnings.NewCachedFinnhubFromEnv()
 			} else {
 				return fmt.Errorf("specify --replay-dir for offline scan or --live for read-only live data")
 			}
@@ -118,6 +116,7 @@ func scanCmd() *cobra.Command {
 
 			res, err := scan.Run(ctx, scan.Options{
 				Symbols:        symbols,
+				SymbolMeta:     symbolMeta,
 				Provider:       provider,
 				Cfg:            effCfg,
 				ProfileMeta:    meta,
@@ -127,6 +126,7 @@ func scanCmd() *cobra.Command {
 				Concurrency:    concurrency,
 				SymbolTimeout:  time.Duration(max(timeoutSec, 5)) * time.Second,
 				StrictQuotes:   meta != nil || replayDir != "",
+				Shortlist:      shortlist,
 				AccountState:   accountState,
 				ExposureEvents: exposureEvents,
 				Earnings:       earningsProv,
@@ -180,6 +180,7 @@ func scanCmd() *cobra.Command {
 	cmd.Flags().IntVar(&concurrency, "concurrency", 4, "Bounded symbol worker concurrency (1-16)")
 	cmd.Flags().IntVar(&timeoutSec, "timeout", 20, "Per-symbol timeout in seconds")
 	cmd.Flags().BoolVar(&live, "live", false, "Enable read-only live market data provider")
+	cmd.Flags().BoolVar(&shortlist, "shortlist", false, "Emit Stage 1 non-executable shortlist for indicative-only candidates (decision remains WAIT)")
 	cmd.Flags().BoolVar(&noJournal, "no-journal", true, "Scan does not append to trade journals")
 	return cmd
 }
@@ -201,18 +202,11 @@ func collectCmd() *cobra.Command {
 			if strings.TrimSpace(outDir) == "" {
 				return fmt.Errorf("--out-dir is required")
 			}
-			var symbols []string
-			if strings.TrimSpace(symbolsRaw) != "" {
-				symbols = parseSymbols(symbolsRaw)
-			} else if strings.TrimSpace(watchlistPath) != "" {
-				wl, err := config.LoadWatchlist(watchlistPath)
-				if err != nil {
-					return err
-				}
-				symbols = wl.Symbols
-			} else {
-				return fmt.Errorf("specify --watchlist or --symbols")
+			wl, err := config.ResolveSymbolSource(watchlistPath, symbolsRaw)
+			if err != nil {
+				return err
 			}
+			symbols := wl.Symbols
 			var asOf time.Time
 			if strings.TrimSpace(asOfRaw) != "" {
 				parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(asOfRaw))

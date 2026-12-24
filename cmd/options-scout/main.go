@@ -60,6 +60,7 @@ No broker execution or live order placement is included.`,
 	root.AddCommand(
 		scanCmd(),
 		collectCmd(),
+		earningsCmd(),
 		observeCmd(),
 		pilotReportCmd(),
 		feasibilityCmd(),
@@ -825,21 +826,23 @@ func autoPlanCmd() *cobra.Command {
 
 func morningReadyCmd() *cobra.Command {
 	var (
-		symbols string
-		maxRisk float64
-		dteMin  int
-		dteMax  int
-		cfgPath string
+		watchlistPath string
+		symbols       string
+		maxRisk       float64
+		dteMin        int
+		dteMax        int
+		cfgPath       string
 	)
 
 	cmd := &cobra.Command{
 		Use:   "morning-ready",
 		Short: "Print readiness diagnostics for live recommendations",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			parsed := parseSymbols(symbols)
-			if len(parsed) == 0 {
-				return fmt.Errorf("--symbols is required")
+			wl, err := config.ResolveSymbolSource(watchlistPath, symbols)
+			if err != nil {
+				return err
 			}
+			parsed := wl.Symbols
 			cfg := loadCfg(cfgPath)
 			if maxRisk <= 0 {
 				maxRisk = cfg.Account.MaxRiskPerTrade
@@ -862,6 +865,7 @@ func morningReadyCmd() *cobra.Command {
 		},
 	}
 
+	cmd.Flags().StringVar(&watchlistPath, "watchlist", "", "Path to watchlist YAML")
 	cmd.Flags().StringVar(&symbols, "symbols", "", "Comma-separated ticker symbols")
 	cmd.Flags().Float64Var(&maxRisk, "max-risk", 0, "Max risk per trade (USD)")
 	cmd.Flags().IntVar(&dteMin, "dte-min", 1, "Minimum DTE")
@@ -1129,16 +1133,7 @@ func envCheckOutput(cfg *config.Config) string {
 }
 
 func parseSymbols(raw string) []string {
-	parts := strings.Split(raw, ",")
-	out := make([]string, 0, len(parts))
-	for _, part := range parts {
-		part = strings.ToUpper(strings.TrimSpace(part))
-		if part == "" {
-			continue
-		}
-		out = append(out, part)
-	}
-	return out
+	return config.ParseSymbolCSV(raw)
 }
 
 func renderMarketClock(clock autodata.MarketClock) string {

@@ -68,9 +68,13 @@ python3 scripts/audit_data_capabilities.py
 python3 scripts/probe_contracts_trading_readonly.py
 ```
 
-Earnings coverage: `FINNHUB_API_KEY` enables the official Finnhub earnings adapter for live scans;
-without it coverage is explicitly unavailable and `UNKNOWN_EARNINGS_COVERAGE` blocks qualified
-recommendations. Historical option bid/ask quotes are unavailable under the current credentials;
+Earnings coverage: `FINNHUB_API_KEY` enables the official Finnhub earnings adapter (header-only `X-Finnhub-Token`) for live scans, backed by a disk TTL cache (`EARNINGS_CACHE_PATH`, default `data/earnings/finnhub_earnings_cache.json`, and `EARNINGS_CACHE_TTL_MINUTES`, default `720`). Use `./options-scout earnings --watchlist configs/watchlists/liquid_core.yaml --json` (or `--refresh`) to inspect or warm the cache. Without fresh coverage or a key, non-exempt symbols remain explicitly unavailable and `UNKNOWN_EARNINGS_COVERAGE` blocks qualified recommendations.
+
+Watchlists & ETF exemption: Watchlist YAML files support both legacy plain ticker lists (`configs/watchlists/pfe_fixture.yaml`) and structured per-symbol mappings with `asset_class` and `earnings_exempt` (`configs/watchlists/liquid_core.yaml`). Symbols with `asset_class: etf` or `earnings_exempt: true` bypass Finnhub earnings lookups and disclose `earnings_exempt: true` in scan coverage. `--watchlist` is supported across `scan`, `collect`, `morning-ready`, `observe`, and `earnings` and is mutually exclusive with `--symbols`.
+
+Stage 1 shortlist mode: `scan --shortlist` preserves all hard gates (`decision: WAIT`, `qualified: []`, indicative quotes remain `REJECTED`), while emitting a strictly non-executable Stage 1 shortlist (`stage: STAGE1_SHORTLIST`, `executable: false`, `live_ready: false`) for candidates whose only remaining blocking reason is `INDICATIVE_QUOTE` and that require Stage 2 live OPRA/exposure verification.
+
+Historical option bid/ask quotes are unavailable under the current credentials;
 forecast evaluation remains `WAIT` with null unverified metrics.
 
 
@@ -87,8 +91,10 @@ python3 scripts/rejection_ledger.py | cmp - docs/research/rejection_ledger.json
 
 | Command | Purpose |
 |---------|---------|
-| `scan` | Read-only deterministic debit spread scanner with offline replay, profile caps, exposure ledger, and coverage disclosure |
+| `scan` | Read-only deterministic debit spread scanner with offline replay, profile caps, exposure ledger, coverage disclosure, and `--shortlist` (Stage 1 non-executable) |
 | `collect` | Capture timestamped read-only chains, underlying bars, and clock into a replay archive |
+| `earnings` | Inspect or refresh cached Finnhub earnings coverage for a `--watchlist` or `--symbols` list |
+| `observe` | Bounded research observations from replay or Alpaca data host (supports `--watchlist` or `--symbols`) |
 | `eval-forecast` | Purged walk-forward forecast research evaluation with untouched holdout, Brier score, calibration, stress sensitivity, and explicit data gaps |
 | `auto-packet` | Build a validated packet from market data |
 | `auto-plan` | Night-before planning only; never outputs a live entry |

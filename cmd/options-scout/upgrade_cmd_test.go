@@ -44,13 +44,12 @@ func TestWatchlistAndSymbolsMutualExclusionAcrossCommands(t *testing.T) {
 func TestObserveAcceptsWatchlistWithDefaultSymbolsFlag(t *testing.T) {
 	wlPath := filepath.Join("..", "..", "configs", "watchlists", "pfe_fixture.yaml")
 	replayDir := filepath.Join("..", "..", "examples", "replay", "pfe_small_account")
-	calPath := filepath.Join("..", "..", "data", "calendar", "alpaca_calendar.json")
-	if _, err := os.Stat(calPath); err != nil {
-		// Create minimal calendar frame in temp dir if repo calendar file is absent.
-		calPath = filepath.Join(t.TempDir(), "cal.json")
-		if err := os.WriteFile(calPath, []byte(`{"sessions":[{"date":"2026-07-06","open":"09:30","close":"16:00"}]}`), 0o600); err != nil {
-			t.Fatal(err)
-		}
+	// Always use a self-contained valid calendar frame so tests do not depend on
+	// untracked runtime data under data/calendar/.
+	calPath := filepath.Join(t.TempDir(), "cal.json")
+	calJSON := `{"source":"test","fetched_at":"2026-07-06T00:00:00Z","timezone":"America/New_York","sessions":[{"date":"2026-07-06","open":"2026-07-06T09:30:00-04:00","close":"2026-07-06T16:00:00-04:00"}]}`
+	if err := os.WriteFile(calPath, []byte(calJSON), 0o600); err != nil {
+		t.Fatal(err)
 	}
 
 	var out bytes.Buffer

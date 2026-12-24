@@ -1,0 +1,279 @@
+{
+  "source": "docs/directional_research_results.json",
+  "protocol_sha256": "c83e17931d41991364da166a431989ab58b11b999f30c83e28d5dd5cdd90e6d9",
+  "holdout_consumed": true,
+  "retuning_allowed": false,
+  "decision": "All OOS skills negative vs B0. Do not retune on this consumed holdout. Require a frozen protocol and genuinely independent data for new validation.",
+  "tests": [
+    {
+      "model": "H1_relative_strength",
+      "horizon_sessions": 3,
+      "status": "rejected",
+      "oos_brier_skill": -0.00310400388880705,
+      "holdout_brier_skill": -0.0015624185455989092,
+      "oos_date_clustered_brier_difference": {
+        "dates": 1451,
+        "mean_diff": 0.0008632455454745514,
+        "std_err": 0.00019244107738240702,
+        "ci95_low": 0.0004860610338050336,
+        "ci95_high": 0.001240430057144069,
+        "t_stat": 4.485765498803372,
+        "p_value": 7.265261404174636e-06
+      },
+      "bh_q": 1.816315351043659e-05,
+      "protocol_sha256": "c83e17931d41991364da166a431989ab58b11b999f30c83e28d5dd5cdd90e6d9"
+    },
+    {
+      "model": "H2_volatility_trend",
+      "horizon_sessions": 3,
+      "status": "rejected",
+      "oos_brier_skill": -0.0007210796537389097,
+      "holdout_brier_skill": -0.00025597091483331447,
+      "oos_date_clustered_brier_difference": {
+        "dates": 1451,
+        "mean_diff": 0.00019259738012987186,
+        "std_err": 0.00011282328682408496,
+        "ci95_low": -2.8536262045334666e-05,
+        "ci95_high": 0.0004137310223050784,
+        "t_stat": 1.7070711690058396,
+        "p_value": 0.08780882512276206
+      },
+      "bh_q": 0.11973930698558463,
+      "protocol_sha256": "c83e17931d41991364da166a431989ab58b11b999f30c83e28d5dd5cdd90e6d9"
+    },
+    {
+      "model": "H3_exhaustion_mean_reversion",
+      "horizon_sessions": 3,
+      "status": "rejected",
+      "oos_brier_skill": -0.0003157602678023341,
+      "holdout_brier_skill": -0.0005300358523652182,
+      "oos_date_clustered_brier_difference": {
+        "dates": 1451,
+        "mean_diff": 7.90992366455056e-05,
+        "std_err": 0.0002109629041464229,
+        "ci95_low": -0.0003343880554814833,
+        "ci95_high": 0.0004925865287724945,
+        "t_stat": 0.374943817566169,
+        "p_value": 0.7077022505431012
+      },
+      "bh_q": 0.7077022505431013,
+      "protocol_sha256": "c83e17931d41991364da166a431989ab58b11b999f30c83e28d5dd5cdd90e6d9"
+    },
+    {
+      "model": "H4_volume_confirmed_momentum",
+      "horizon_sessions": 3,
+      "status": "rejected",
+      "oos_brier_skill": -0.0008066386550484861,
+      "holdout_brier_skill": 0.0012124754919635716,
+      "oos_date_clustered_brier_difference": {
+        "dates": 1451,
+        "mean_diff": 0.00018442533830830403,
+        "std_err": 0.0002516019216788995,
+        "ci95_low": -0.00030871442818233895,
+        "ci95_high": 0.0006775651047989471,
+        "t_stat": 0.7330044900995317,
+        "p_value": 0.4635556908207442
+      },
+      "bh_q": 0.4966668115936545,
+      "protocol_sha256": "c83e17931d41991364da166a431989ab58b11b999f30c83e28d5dd5cdd90e6d9"
+    },
+    {
+      "model": "H5_regime_conditioned",
+      "horizon_sessions": 3,
+      "status": "rejected",
+      "oos_brier_skill": -0.012535303098401673,
+      "holdout_brier_skill": -0.003083213390049133,
+      "oos_date_clustered_brier_difference": {
+        "dates": 1451,
+        "mean_diff": 0.003302761264310652,
+        "std_err": 0.0006042980989367059,
+        "ci95_low": 0.0021183369903947083,
+        "ci95_high": 0.0044871855382265955,
+        "t_stat": 5.46545036319332,
+        "p_value": 4.617329871706304e-08
+      },
+      "bh_q": 1.731498701889864e-07,
+      "protocol_sha256": "c83e17931d41991364da166a431989ab58b11b999f30c83e28d5dd5cdd90e6d9"
+    },
+    {
+      "model": "H1_relative_strength",
+      "horizon_sessions": 5,
+      "status": "rejected",
+      "oos_brier_skill": -0.0036456514530589512,
+      "holdout_brier_skill": -0.0005578600423057356,
+      "oos_date_clustered_brier_difference": {
+        "dates": 1451,
+        "mean_diff": 0.0009546236120680207,
+        "std_err": 0.00017603333598662223,
+        "ci95_low": 0.0006095982735342411,
+        "ci95_high": 0.0012996489506018002,
+        "t_stat": 5.422970636314975,
+        "p_value": 5.861662459840484e-08
+      },
+      "bh_q": 1.7584987379521453e-07,
+      "protocol_sha256": "c83e17931d41991364da166a431989ab58b11b999f30c83e28d5dd5cdd90e6d9"
+    },
+    {
+      "model": "H2_volatility_trend",
+      "horizon_sessions": 5,
+      "status": "rejected",
+      "oos_brier_skill": -0.001396128647753736,
+      "holdout_brier_skill": -0.00041353896695550674,
+      "oos_date_clustered_brier_difference": {
+        "dates": 1451,
+        "mean_diff": 0.00037427497206802694,
+        "std_err": 0.00014415711342317996,
+        "ci95_low": 9.172702975859424e-05,
+        "ci95_high": 0.0006568229143774596,
+        "t_stat": 2.5962990183448333,
+        "p_value": 0.009423401740257607
+      },
+      "bh_q": 0.01570566956709601,
+      "protocol_sha256": "c83e17931d41991364da166a431989ab58b11b999f30c83e28d5dd5cdd90e6d9"
+    },
+    {
+      "model": "H3_exhaustion_mean_reversion",
+      "horizon_sessions": 5,
+      "status": "rejected",
+      "oos_brier_skill": -0.0008289771155991499,
+      "holdout_brier_skill": 0.00017046590700309228,
+      "oos_date_clustered_brier_difference": {
+        "dates": 1451,
+        "mean_diff": 0.00021148393546235127,
+        "std_err": 0.0001420932579899199,
+        "ci95_low": -6.701885019789176e-05,
+        "ci95_high": 0.0004899867211225942,
+        "t_stat": 1.4883460232670147,
+        "p_value": 0.1366596635022947
+      },
+      "bh_q": 0.17082457937786835,
+      "protocol_sha256": "c83e17931d41991364da166a431989ab58b11b999f30c83e28d5dd5cdd90e6d9"
+    },
+    {
+      "model": "H4_volume_confirmed_momentum",
+      "horizon_sessions": 5,
+      "status": "rejected",
+      "oos_brier_skill": -0.0013282829025189624,
+      "holdout_brier_skill": 0.0003569547416519825,
+      "oos_date_clustered_brier_difference": {
+        "dates": 1451,
+        "mean_diff": 0.00034645881878307005,
+        "std_err": 0.00016357655649311441,
+        "ci95_low": 2.5848768056565807e-05,
+        "ci95_high": 0.0006670688695095743,
+        "t_stat": 2.118022449003283,
+        "p_value": 0.034173166515551766
+      },
+      "bh_q": 0.051259749773327645,
+      "protocol_sha256": "c83e17931d41991364da166a431989ab58b11b999f30c83e28d5dd5cdd90e6d9"
+    },
+    {
+      "model": "H5_regime_conditioned",
+      "horizon_sessions": 5,
+      "status": "rejected",
+      "oos_brier_skill": -0.02272541937700323,
+      "holdout_brier_skill": -0.0038545233144908764,
+      "oos_date_clustered_brier_difference": {
+        "dates": 1451,
+        "mean_diff": 0.006097344589953329,
+        "std_err": 0.0010416873840360203,
+        "ci95_low": 0.004055637317242729,
+        "ci95_high": 0.008139051862663928,
+        "t_stat": 5.8533343912922815,
+        "p_value": 4.818140073646581e-09
+      },
+      "bh_q": 2.4090700368232907e-08,
+      "protocol_sha256": "c83e17931d41991364da166a431989ab58b11b999f30c83e28d5dd5cdd90e6d9"
+    },
+    {
+      "model": "H1_relative_strength",
+      "horizon_sessions": 10,
+      "status": "rejected",
+      "oos_brier_skill": -0.007591604290740683,
+      "holdout_brier_skill": -0.0002893790064568691,
+      "oos_date_clustered_brier_difference": {
+        "dates": 1451,
+        "mean_diff": 0.0020056220147488214,
+        "std_err": 0.0002145366243218316,
+        "ci95_low": 0.0015851302310780314,
+        "ci95_high": 0.0024261137984196114,
+        "t_stat": 9.34862297329774,
+        "p_value": 8.879621389017083e-21
+      },
+      "bh_q": 1.3319432083525626e-19,
+      "protocol_sha256": "c83e17931d41991364da166a431989ab58b11b999f30c83e28d5dd5cdd90e6d9"
+    },
+    {
+      "model": "H2_volatility_trend",
+      "horizon_sessions": 10,
+      "status": "rejected",
+      "oos_brier_skill": -0.0023505199923785636,
+      "holdout_brier_skill": -0.0017761381136165433,
+      "oos_date_clustered_brier_difference": {
+        "dates": 1451,
+        "mean_diff": 0.0005950850244476091,
+        "std_err": 0.00022071989391341478,
+        "ci95_low": 0.0001624740323773161,
+        "ci95_high": 0.001027696016517902,
+        "t_stat": 2.696109597991436,
+        "p_value": 0.0070154579990824644
+      },
+      "bh_q": 0.013153983748279622,
+      "protocol_sha256": "c83e17931d41991364da166a431989ab58b11b999f30c83e28d5dd5cdd90e6d9"
+    },
+    {
+      "model": "H3_exhaustion_mean_reversion",
+      "horizon_sessions": 10,
+      "status": "rejected",
+      "oos_brier_skill": -0.005138025505525112,
+      "holdout_brier_skill": 0.0002466293124231411,
+      "oos_date_clustered_brier_difference": {
+        "dates": 1451,
+        "mean_diff": 0.0012682074693594419,
+        "std_err": 0.00037192600621817513,
+        "ci95_low": 0.0005392324971718186,
+        "ci95_high": 0.001997182441547065,
+        "t_stat": 3.409838108001246,
+        "p_value": 0.0006500145178006503
+      },
+      "bh_q": 0.0013928882524299648,
+      "protocol_sha256": "c83e17931d41991364da166a431989ab58b11b999f30c83e28d5dd5cdd90e6d9"
+    },
+    {
+      "model": "H4_volume_confirmed_momentum",
+      "horizon_sessions": 10,
+      "status": "rejected",
+      "oos_brier_skill": -0.0013510326539436512,
+      "holdout_brier_skill": -0.00035332454046588246,
+      "oos_date_clustered_brier_difference": {
+        "dates": 1451,
+        "mean_diff": 0.00030489763534942226,
+        "std_err": 0.0002613530451978446,
+        "ci95_low": -0.0002073543332383531,
+        "ci95_high": 0.0008171496039371976,
+        "t_stat": 1.1666121399833485,
+        "p_value": 0.24336703848615215
+      },
+      "bh_q": 0.2808081213301756,
+      "protocol_sha256": "c83e17931d41991364da166a431989ab58b11b999f30c83e28d5dd5cdd90e6d9"
+    },
+    {
+      "model": "H5_regime_conditioned",
+      "horizon_sessions": 10,
+      "status": "rejected",
+      "oos_brier_skill": -0.023607847189576203,
+      "holdout_brier_skill": -0.008888412934339618,
+      "oos_date_clustered_brier_difference": {
+        "dates": 1451,
+        "mean_diff": 0.006021633127593824,
+        "std_err": 0.0007383412142383306,
+        "ci95_low": 0.004574484347686696,
+        "ci95_high": 0.007468781907500952,
+        "t_stat": 8.155623729884445,
+        "p_value": 3.473823854734041e-16
+      },
+      "bh_q": 2.6053678910505308e-15,
+      "protocol_sha256": "c83e17931d41991364da166a431989ab58b11b999f30c83e28d5dd5cdd90e6d9"
+    }
+  ]
+}

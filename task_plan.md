@@ -30,6 +30,10 @@ No live trading. Manual execution only. WAIT is default output.
 | M17 | Earnings provider interface + Finnhub adapter + explicit unavailable state | complete (no FINNHUB_API_KEY configured; unknown coverage still blocks) |
 | M18 | Phase C underlying directional research (SIP daily bars, HIP pre-registered protocol, walk-forward, holdout) | complete (0 research candidates; no directional skill; options execution unverified) |
 | M19 | Historical OPRA option bid/ask archive for options forecast validation | pending (external data needed) |
+| M20 | Phase D provider comparison + Phase E bounded/resumable observation collector | complete (offline pilot verified; live unverified) |
+| M21 | Phase F small-account mechanical feasibility sensitivity | complete (synthetic exploratory; WAIT) |
+| M22 | Phase F2 options-specific research assessment (7 families ranked) | complete |
+| M23 | Phase G research docs, rejection ledger, final verdict | complete (race passed on Penguin) |
 
 ## Build & Verify Commands
 ```bash

@@ -144,6 +144,23 @@ func (p *AlpacaProvider) Chain(symbol string) (*optionsdata.Chain, error) {
 // ChainWithContext fetches the full paginated option snapshot chain with bounded retries,
 // repeated-token protection, deduplication, and explicit partial-data reporting.
 func (p *AlpacaProvider) ChainWithContext(ctx context.Context, symbol string) (*optionsdata.Chain, error) {
+	return p.snapshotChain(ctx, symbol, false)
+}
+
+// Observe uses only market data GETs. Never contact the trading host for
+// metadata, even when open interest or settlement terms are unavailable.
+func (p *AlpacaProvider) Observe(ctx context.Context, symbol string) (*marketdata.Quote, *optionsdata.Chain, error) {
+	var payload stockSnapshotResponse
+	path := fmt.Sprintf("/v2/stocks/%s/snapshot", url.PathEscape(symbol))
+	if err := p.getWithRetry(ctx, p.dataBaseURL, path, url.Values{"feed": {p.stockFeed}}, &payload); err != nil {
+		return nil, nil, err
+	}
+	q := &marketdata.Quote{Symbol: symbol, Last: payload.LatestTrade.Price, Timestamp: parseTimestamp(payload.LatestTrade.Timestamp), Bid: payload.LatestQuote.BidPrice, Ask: payload.LatestQuote.AskPrice}
+	chain, err := p.snapshotChain(ctx, symbol, true)
+	return q, chain, err
+}
+
+func (p *AlpacaProvider) snapshotChain(ctx context.Context, symbol string, observationOnly bool) (*optionsdata.Chain, error) {
 	sym := strings.ToUpper(strings.TrimSpace(symbol))
 	path := fmt.Sprintf("/v1beta1/options/snapshots/%s", url.PathEscape(sym))
 	asOf := p.nowFn()
@@ -160,6 +177,11 @@ func (p *AlpacaProvider) ChainWithContext(ctx context.Context, symbol string) (*
 		q := url.Values{
 			"feed":  []string{p.optionsFeed},
 			"limit": []string{"1000"},
+		}
+		if observationOnly {
+			date := asOf.In(optionsdata.ExchangeLocation())
+			q.Set("expiration_date_gte", date.AddDate(0, 0, 1).Format(time.DateOnly))
+			q.Set("expiration_date_lte", date.AddDate(0, 0, 21).Format(time.DateOnly))
 		}
 		if pageToken != "" {
 			q.Set("page_token", pageToken)
@@ -215,7 +237,10 @@ func (p *AlpacaProvider) ChainWithContext(ctx context.Context, symbol string) (*
 
 	// Best-effort metadata enrichment from documented /v2/options/contracts endpoint
 	// (active list first, then per-symbol fallback so inactive/expired contracts resolve).
-	metaMap, _, _ := p.fetchContractMetadata(ctx, sym, contractSymbols)
+	var metaMap map[string]optionContractMeta
+	if !observationOnly {
+		metaMap, _, _ = p.fetchContractMetadata(ctx, sym, contractSymbols)
+	}
 
 	// Determine returned quote-feed provenance from payload markers only. Never infer "opra"
 	// just because it was requested.

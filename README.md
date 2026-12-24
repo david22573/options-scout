@@ -73,6 +73,16 @@ without it coverage is explicitly unavailable and `UNKNOWN_EARNINGS_COVERAGE` bl
 recommendations. Historical option bid/ask quotes are unavailable under the current credentials;
 forecast evaluation remains `WAIT` with null unverified metrics.
 
+
+# Phase D–G research artifacts and tools
+./options-scout observe --dry-run --symbols PFE --replay-dir examples/replay/pfe_small_account
+./options-scout observe --replay-dir examples/replay/pfe_small_account --symbols PFE \
+  --out-dir data/observations --max-observations 1 --max-duration 30s --max-storage-bytes 100000000
+./options-scout feasibility | python3 -m json.tool
+python3 scripts/rejection_ledger.py | cmp - docs/research/rejection_ledger.json
+# Reports: docs/research/{options_provider_comparison,forward_collection_readiness,small_account_feasibility,options_specific_research,phase3_verdict}.md
+#          docs/research/rejection_ledger.json
+
 ## Commands
 
 | Command | Purpose |

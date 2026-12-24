@@ -60,6 +60,8 @@ No broker execution or live order placement is included.`,
 	root.AddCommand(
 		scanCmd(),
 		collectCmd(),
+		observeCmd(),
+		feasibilityCmd(),
 		evalForecastCmd(),
 		calendarCmd(),
 		directionResearchCmd(),

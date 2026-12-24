@@ -1019,3 +1019,12 @@ func finalizeBuildResult(result BuildResult) BuildResult {
 	result.Readiness.RecommendationAllowed = recommendationAllowed(result.Readiness, result.ChainPartial)
 	return dedupeReasons(result)
 }
+
+// ResearchVerticals evaluates strict pair diagnostics without issuing recommendations.
+// Unknown event coverage stays unknown. Account, session and forecast qualification
+// are intentionally outside this research-only result.
+func ResearchVerticals(chain *optionsdata.Chain, price float64, asOf time.Time, cfg *config.Config, source string) ([]CandidateEvaluation, []string) {
+	in := BuildInput{Symbol: chain.Symbol, AsOf: asOf, DTEMin: cfg.Filters.MinDTEDebit, DTEMax: cfg.Filters.MaxDTEDebit, Direction: "both", StrictQuotes: true}
+	evals, _, reasons := evaluateAllVerticals(chain, price, in, cfg, asOf, nil, source)
+	return evals, reasons
+}

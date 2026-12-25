@@ -2,6 +2,7 @@ package scan
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -151,40 +152,43 @@ func TestLiveExposureExpiresDuringChain(t *testing.T) {
 
 func TestCollectUsesCompletionClockForReplay(t *testing.T) {
 	start := time.Date(2026, 7, 6, 10, 30, 0, 0, optionsdata.ExchangeLocation())
-	for _, pinned := range []bool{false, true} {
-		rp := replay.NewReplayProvider("../../examples/replay/pfe_small_account", start)
-		dir := t.TempDir()
-		var asOf time.Time
-		want := start.Add(2 * time.Minute)
-		if pinned {
-			asOf = start
-			want = start
-		}
-		_, err := replay.CollectSnapshot(context.Background(), &advancingClockProvider{rp: rp, t0: start}, []string{"PFE"}, dir, asOf)
-		if err != nil {
-			t.Fatal(err)
-		}
-		captured := replay.NewReplayProvider(dir, time.Time{})
-		clock, err := captured.MarketClock()
-		if err != nil {
-			t.Fatal(err)
-		}
-		m, err := captured.Manifest()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !clock.Timestamp.Equal(want) || !m.AsOf.Equal(want) {
-			t.Fatalf("clock=%v manifest=%v want=%v", clock.Timestamp, m.AsOf, want)
-		}
-		if !pinned {
-			ch, err := captured.Chain("PFE")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if ch.Contracts[0].QuoteTimestamp.After(clock.Timestamp) {
-				t.Fatal("future quote on replay")
-			}
-		}
+	rp := replay.NewReplayProvider("../../examples/replay/pfe_small_account", start)
+	dir := t.TempDir()
+	want := start.Add(2 * time.Minute)
+	if _, err := replay.CollectSnapshot(context.Background(), &advancingClockProvider{rp: rp, t0: start}, []string{"PFE"}, dir, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	captured := replay.NewReplayProvider(dir, time.Time{})
+	clock, err := captured.MarketClock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := captured.Manifest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !clock.Timestamp.Equal(want) || !m.AsOf.Equal(want) {
+		t.Fatalf("clock=%v manifest=%v want=%v", clock.Timestamp, m.AsOf, want)
+	}
+	ch, err := captured.Chain("PFE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ch.Contracts[0].QuoteTimestamp.After(clock.Timestamp) {
+		t.Fatal("future quote on replay")
+	}
+}
+
+func TestCollectRejectsPinnedCutoffThatDisagreesWithCompletionClock(t *testing.T) {
+	start := time.Date(2026, 7, 6, 10, 30, 0, 0, optionsdata.ExchangeLocation())
+	rp := replay.NewReplayProvider("../../examples/replay/pfe_small_account", start)
+	dir := t.TempDir()
+	_, err := replay.CollectSnapshot(context.Background(), &advancingClockProvider{rp: rp, t0: start}, []string{"PFE"}, dir, start)
+	if err == nil {
+		t.Fatal("pinned as-of must not publish an archive whose evidence is stamped after the cutoff")
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "manifest.json")); !os.IsNotExist(statErr) {
+		t.Fatalf("failed capture must not publish manifest: %v", statErr)
 	}
 }
 
@@ -260,11 +264,12 @@ func TestLaterSymbolCloseBlocksEarlierShortlist(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	first := r.Coverage.PerSymbolStatus[0]
-	if first.Session != "REGULAR" {
-		first = r.Coverage.PerSymbolStatus[1]
+	if len(r.Shortlist) != 0 {
+		t.Fatalf("shortlist must be empty after close: %+v", r.Shortlist)
 	}
-	if first.Session != "REGULAR" || len(r.Shortlist) != 0 || !hasStr(first.ReasonCodes, "WAIT_FOR_MARKET_OPEN") {
-		t.Fatalf("first=%+v shortlist=%+v", first, r.Shortlist)
+	for _, st := range r.Coverage.PerSymbolStatus {
+		if st.Session != "CLOSED" || !hasStr(st.ReasonCodes, "WAIT_FOR_MARKET_OPEN") {
+			t.Fatalf("symbol %s not blocked at final close: %+v", st.Symbol, st)
+		}
 	}
 }

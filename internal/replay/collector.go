@@ -24,18 +24,11 @@ type CollectResult struct {
 
 // CollectSnapshot performs a read-only capture of clock, underlying bars/quotes, and full option chains
 // into outDir in replay format so scans and exit evaluations can be replayed deterministically offline.
+//
+// The capture is written into an isolated generation directory and published with atomic renames
+// only after the completion clock and every observation cutoff validate. A failed or cancelled
+// capture leaves any prior archive at outDir intact and never reports symbols as captured.
 func CollectSnapshot(ctx context.Context, provider autodata.Provider, symbols []string, outDir string, asOf time.Time) (CollectResult, error) {
-	pending := make(map[string]serialChain)
-	if err := os.MkdirAll(filepath.Join(outDir, "underlying"), 0755); err != nil {
-		return CollectResult{}, err
-	}
-	if err := os.MkdirAll(filepath.Join(outDir, "chains"), 0755); err != nil {
-		return CollectResult{}, err
-	}
-	if err := os.MkdirAll(filepath.Join(outDir, "events"), 0755); err != nil {
-		return CollectResult{}, err
-	}
-
 	norm := make([]string, 0, len(symbols))
 	seen := make(map[string]struct{})
 	for _, s := range symbols {
@@ -55,12 +48,47 @@ func CollectSnapshot(ctx context.Context, provider autodata.Provider, symbols []
 		OutDir:  outDir,
 		Symbols: norm,
 	}
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
+
+	parent := filepath.Dir(outDir)
+	if err := os.MkdirAll(parent, 0755); err != nil {
+		return res, err
+	}
+	genDir, err := os.MkdirTemp(parent, "."+filepath.Base(outDir)+".gen-")
+	if err != nil {
+		return res, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.RemoveAll(genDir)
+		}
+	}()
+	for _, sub := range []string{"underlying", "chains", "events"} {
+		if err := os.MkdirAll(filepath.Join(genDir, sub), 0755); err != nil {
+			return res, err
+		}
+	}
 
 	rp, isReplay := provider.(*ReplayProvider)
 	synthetic := false
 	if isReplay {
 		if srcManifest, err := rp.Manifest(); err == nil && srcManifest != nil {
 			synthetic = srcManifest.Synthetic
+		}
+	}
+
+	type pendingSymbol struct {
+		sym string
+		ch  *optionsdata.Chain
+	}
+	var pending []pendingSymbol
+	var maxObserved time.Time
+	noteObserved := func(ts time.Time) {
+		if ts.After(maxObserved) {
+			maxObserved = ts
 		}
 	}
 
@@ -71,11 +99,19 @@ func CollectSnapshot(ctx context.Context, provider autodata.Provider, symbols []
 		q, qerr := provider.Quote(sym)
 		daily, derr := provider.DailyCandles(sym, 60)
 		intra, ierr := provider.IntradayCandles(sym, "1m", 390)
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
 		if qerr != nil || derr != nil || ierr != nil {
 			res.Gaps = append(res.Gaps, fmt.Sprintf("%s underlying incomplete (quote=%v daily=%v intraday=%v)", sym, qerr, derr, ierr))
 			continue
 		}
-		if err := writeJSON(filepath.Join(outDir, "underlying", sym+".json"), UnderlyingFixture{
+		if q == nil {
+			res.Gaps = append(res.Gaps, fmt.Sprintf("%s underlying quote missing", sym))
+			continue
+		}
+		noteObserved(q.Timestamp)
+		if err := writeJSON(filepath.Join(genDir, "underlying", sym+".json"), UnderlyingFixture{
 			Symbol:   sym,
 			Quote:    q,
 			Daily:    daily,
@@ -85,6 +121,9 @@ func CollectSnapshot(ctx context.Context, provider autodata.Provider, symbols []
 		}
 
 		ch, cerr := provider.Chain(sym)
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
 		if cerr != nil || ch == nil {
 			res.Gaps = append(res.Gaps, fmt.Sprintf("%s option chain unavailable: %v", sym, cerr))
 			continue
@@ -92,61 +131,107 @@ func CollectSnapshot(ctx context.Context, provider autodata.Provider, symbols []
 		if ch.Partial {
 			res.Gaps = append(res.Gaps, fmt.Sprintf("%s option chain partial: %s", sym, ch.PartialReason))
 		}
-		pending[sym] = serializeChain(ch, asOf)
+		for _, c := range ch.Contracts {
+			noteObserved(c.QuoteTimestamp)
+		}
+		pending = append(pending, pendingSymbol{sym: sym, ch: ch})
 		if isReplay {
 			if ef, err := rp.EventCoverage(sym); err == nil && ef != nil {
-				if err := writeJSON(filepath.Join(outDir, "events", sym+".json"), ef); err != nil {
+				if err := writeJSON(filepath.Join(genDir, "events", sym+".json"), ef); err != nil {
 					return res, err
 				}
 			}
 		}
-		res.Captured = append(res.Captured, sym)
 	}
 
-	// Replay uses one clock for every symbol. Sample it after the last fetch
-	// so quotes captured during pagination are not future data on replay.
-	if clock, err := provider.MarketClock(); err == nil && clock != nil {
-		cf := ClockFixture{
-			Timestamp: clock.Timestamp,
-			IsOpen:    clock.IsOpen,
-			NextOpen:  clock.NextOpen,
-			NextClose: clock.NextClose,
-		}
-		if asOf.IsZero() {
-			asOf = cf.Timestamp
-		}
-		cf.Timestamp = asOf
-		if err := writeJSON(filepath.Join(outDir, "clock.json"), cf); err != nil {
-			return res, err
-		}
-	} else {
-		res.Gaps = append(res.Gaps, fmt.Sprintf("clock unavailable: %v", err))
+	if err := ctx.Err(); err != nil {
+		return res, err
 	}
 
-	if asOf.IsZero() {
-		asOf = time.Now()
+	// Replay uses one coherent clock for every symbol. Sample it after the last fetch so
+	// quotes captured during pagination are not future data on replay. A zero/absent clock
+	// can never be synthesized from host wall time or a prior archive's clock.json.
+	clock, cerr := provider.MarketClock()
+	if cerr != nil || clock == nil || clock.Timestamp.IsZero() {
+		return res, fmt.Errorf("replay capture: completion clock unavailable or zero (err=%v)", cerr)
 	}
-	for _, sym := range res.Captured {
-		ch := pending[sym]
-		ch.AsOf = asOf.Format(time.RFC3339Nano)
-		if err := writeJSON(filepath.Join(outDir, "chains", sym+".json"), ch); err != nil {
+	cutoff := asOf
+	if cutoff.IsZero() {
+		cutoff = clock.Timestamp
+	} else if !clock.Timestamp.Equal(cutoff) {
+		return res, fmt.Errorf("replay capture: pinned as-of %s does not match provider clock %s", cutoff.Format(time.RFC3339Nano), clock.Timestamp.Format(time.RFC3339Nano))
+	}
+	if !maxObserved.IsZero() && maxObserved.After(cutoff) {
+		return res, fmt.Errorf("replay capture: observation timestamp %s is after capture cutoff %s", maxObserved.Format(time.RFC3339Nano), cutoff.Format(time.RFC3339Nano))
+	}
+	cf := ClockFixture{
+		Timestamp: cutoff,
+		IsOpen:    clock.IsOpen,
+		NextOpen:  clock.NextOpen,
+		NextClose: clock.NextClose,
+	}
+	if err := writeJSON(filepath.Join(genDir, "clock.json"), cf); err != nil {
+		return res, err
+	}
+
+	captured := make([]string, 0, len(pending))
+	for _, item := range pending {
+		if err := ctx.Err(); err != nil {
 			return res, err
 		}
+		sc := serializeChain(item.ch, cutoff)
+		if err := writeJSON(filepath.Join(genDir, "chains", item.sym+".json"), sc); err != nil {
+			return res, err
+		}
+		captured = append(captured, item.sym)
 	}
 
 	manifest := Manifest{
 		Name:       filepath.Base(outDir),
 		CreatedAt:  time.Now().UTC(),
-		AsOf:       asOf,
+		AsOf:       cutoff,
 		Symbols:    norm,
 		DataSource: provider.Name(),
 		Synthetic:  synthetic,
 		Notes:      "Read-only snapshot capture; no historical exit quotes recorded until subsequent collection at fixed exit rule timestamp.",
 	}
-	if err := writeJSON(filepath.Join(outDir, "manifest.json"), manifest); err != nil {
+	if err := writeJSON(filepath.Join(genDir, "manifest.json"), manifest); err != nil {
 		return res, err
 	}
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
+
+	if err := publishGeneration(genDir, outDir); err != nil {
+		return res, err
+	}
+	committed = true
+	res.Captured = captured
 	return res, nil
+}
+
+// publishGeneration atomically replaces target with genDir via same-parent renames.
+// If a previous target exists it is restored when the replacement rename fails.
+func publishGeneration(genDir, target string) error {
+	backup := ""
+	if _, err := os.Stat(target); err == nil {
+		backup = fmt.Sprintf("%s.bak-%d", target, time.Now().UnixNano())
+		if err := os.Rename(target, backup); err != nil {
+			return fmt.Errorf("replay capture: could not move previous archive aside: %w", err)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("replay capture: stat %s: %w", target, err)
+	}
+	if err := os.Rename(genDir, target); err != nil {
+		if backup != "" {
+			_ = os.Rename(backup, target)
+		}
+		return fmt.Errorf("replay capture: publish archive: %w", err)
+	}
+	if backup != "" {
+		_ = os.RemoveAll(backup)
+	}
+	return nil
 }
 
 type serialChain struct {
@@ -188,7 +273,13 @@ type serialContract struct {
 	OpenInterestKnown   *bool                     `json:"open_interest_known,omitempty"`
 	IV                  float64                   `json:"iv,omitempty"`
 	Delta               float64                   `json:"delta,omitempty"`
+	Gamma               float64                   `json:"gamma,omitempty"`
 	Theta               float64                   `json:"theta,omitempty"`
+	Vega                float64                   `json:"vega,omitempty"`
+	Rho                 float64                   `json:"rho,omitempty"`
+	Status              string                    `json:"status,omitempty"`
+	Tradable            *bool                     `json:"tradable,omitempty"`
+	Style               string                    `json:"style,omitempty"`
 	Multiplier          int                       `json:"multiplier,omitempty"`
 	DeliverableShares   int                       `json:"deliverable_shares,omitempty"`
 	DeliverableType     string                    `json:"deliverable_type,omitempty"`
@@ -238,7 +329,13 @@ func serializeChain(ch *optionsdata.Chain, asOf time.Time) serialChain {
 			OpenInterestKnown:   &ok,
 			IV:                  c.IV,
 			Delta:               c.Delta,
+			Gamma:               c.Gamma,
 			Theta:               c.Theta,
+			Vega:                c.Vega,
+			Rho:                 c.Rho,
+			Status:              c.Status,
+			Tradable:            c.Tradable,
+			Style:               c.Style,
 			Multiplier:          c.Multiplier,
 			DeliverableShares:   c.DeliverableShares,
 			DeliverableType:     c.DeliverableType,

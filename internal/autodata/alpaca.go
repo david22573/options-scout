@@ -401,8 +401,9 @@ func (p *AlpacaProvider) snapshotChain(ctx context.Context, symbol string, obser
 	// Best-effort metadata enrichment from documented /v2/options/contracts endpoint
 	// (active list first, then per-symbol fallback so inactive/expired contracts resolve).
 	var metaMap map[string]optionContractMeta
+	metaPartial, metaReason := false, ""
 	if !observationOnly {
-		metaMap, _, _ = p.fetchContractMetadata(ctx, sym, contractSymbols)
+		metaMap, metaPartial, metaReason = p.fetchContractMetadata(ctx, sym, contractSymbols)
 	}
 
 	// Determine returned quote-feed provenance from payload markers only. Never infer "opra"
@@ -446,6 +447,18 @@ func (p *AlpacaProvider) snapshotChain(ctx context.Context, symbol string, obser
 	chainFeed := returnedFeed
 	if chainFeed == "" {
 		chainFeed = requestedFeed // legacy field reflects request; provenance below distinguishes it
+	}
+	if metaPartial {
+		if !partial {
+			partial = true
+			coverage = "PARTIAL"
+		}
+		if partialReason == "" {
+			partialReason = "CONTRACT_METADATA_PARTIAL"
+			if strings.TrimSpace(metaReason) != "" {
+				partialReason = "CONTRACT_METADATA_PARTIAL: " + strings.TrimSpace(metaReason)
+			}
+		}
 	}
 	chain := &optionsdata.Chain{
 		Symbol:         sym,
@@ -508,22 +521,30 @@ func (p *AlpacaProvider) snapshotChain(ctx context.Context, symbol string, obser
 					deliverableShares = amt
 				}
 			}
-			if sizeVal, err := strconv.Atoi(strings.TrimSpace(meta.Size)); err == nil && sizeVal > 0 {
-				if deliverableShares == 0 {
-					deliverableShares = sizeVal
+			explicitInvalidMultiplier := false
+			if multRaw := strings.TrimSpace(meta.Multiplier); multRaw != "" {
+				if multVal, err := strconv.Atoi(multRaw); err == nil && multVal > 0 {
+					multiplier = multVal
+				} else {
+					// An explicit zero/negative/unparseable multiplier is not evidence of a standard contract.
+					multiplier = 0
+					explicitInvalidMultiplier = true
 				}
-				multiplier = sizeVal
-			}
-			if multVal, err := strconv.Atoi(strings.TrimSpace(meta.Multiplier)); err == nil && multVal > 0 {
-				multiplier = multVal
 			}
 			contractStatus = meta.Status
-			tradableVal := meta.Tradable
-			tradable = &tradableVal
+			if meta.Tradable != nil {
+				tradableVal := *meta.Tradable
+				tradable = &tradableVal
+			}
 			style = meta.Style
 			// Standard 100-share equity deliverable classification from explicit metadata.
+			// Size is never substituted for deliverables or multiplier.
 			probe := optionsdata.Contract{Symbol: sym, DeliverableDetails: deliverableDetails, DeliverableKnown: deliverableKnown, Multiplier: multiplier, DeliverableShares: deliverableShares}
-			if len(deliverableDetails) > 0 {
+			if explicitInvalidMultiplier {
+				deliverableType = "non_standard"
+				t := true
+				adjusted = &t
+			} else if len(deliverableDetails) > 0 {
 				if okStd, _ := optionsdata.IsStandard100ShareContract(probe, true); okStd {
 					deliverableType = "standard"
 				} else {
@@ -648,9 +669,10 @@ func (p *AlpacaProvider) fetchContractMetadata(ctx context.Context, symbol strin
 		pages++
 		for _, c := range payload.OptionContracts {
 			key := strings.ToUpper(strings.TrimSpace(c.Symbol))
-			if key != "" {
-				out[key] = c
+			if key == "" || !metaIdentityMatches(c, symbol, key) {
+				continue
 			}
+			out[key] = c
 		}
 		next := strings.TrimSpace(payload.NextPageToken)
 		if next == "" {
@@ -672,15 +694,32 @@ func (p *AlpacaProvider) fetchContractMetadata(ctx context.Context, symbol strin
 
 	// Per-symbol lookup resolves inactive/expired contracts (status=expired returns empty on
 	// Alpaca; the documented path endpoint works for both active and inactive symbols) and
-	// supplies deliverables omitted from list responses where available.
+	// supplies deliverables omitted from incomplete list responses.
+	const maxDetailLookups = 50
+	detailLookups := 0
 	for _, raw := range needed {
 		key := strings.ToUpper(strings.TrimSpace(raw))
 		if key == "" {
 			continue
 		}
-		if _, ok := out[key]; ok {
+		if existing, ok := out[key]; ok && metaComplete(existing) {
 			continue
 		}
+		if ctx.Err() != nil {
+			partial = true
+			if reason == "" {
+				reason = ctx.Err().Error()
+			}
+			break
+		}
+		if detailLookups >= maxDetailLookups {
+			partial = true
+			if reason == "" {
+				reason = "METADATA_LOOKUP_BUDGET_EXCEEDED"
+			}
+			break
+		}
+		detailLookups++
 		meta, err := p.lookupContract(ctx, key)
 		if err != nil {
 			partial = true
@@ -689,11 +728,114 @@ func (p *AlpacaProvider) fetchContractMetadata(ctx context.Context, symbol strin
 			}
 			continue
 		}
-		if strings.EqualFold(strings.TrimSpace(meta.Symbol), key) {
+		if meta == nil || !metaIdentityMatches(*meta, symbol, key) {
+			partial = true
+			if reason == "" {
+				reason = "CONTRACT_IDENTITY_MISMATCH"
+			}
+			continue
+		}
+		if existing, ok := out[key]; ok {
+			out[key] = mergeContractMeta(existing, *meta)
+		} else {
 			out[key] = *meta
 		}
 	}
 	return out, partial, reason
+}
+
+// metaIdentityMatches rejects metadata rows whose symbol, underlying or root identity
+// does not match the requested contract.
+func metaIdentityMatches(m optionContractMeta, underlying, contractKey string) bool {
+	if strings.TrimSpace(m.Symbol) == "" || !strings.EqualFold(strings.TrimSpace(m.Symbol), contractKey) {
+		return false
+	}
+	if us := strings.TrimSpace(m.UnderlyingSymbol); us != "" && !strings.EqualFold(us, underlying) {
+		return false
+	}
+	if rs := strings.TrimSpace(m.RootSymbol); rs != "" && !strings.EqualFold(rs, underlying) {
+		return false
+	}
+	return true
+}
+
+// metaComplete reports whether metadata carries the required explicit contract evidence.
+// Presence of a list row alone does not make an incomplete row authoritative.
+func metaComplete(m optionContractMeta) bool {
+	if strings.TrimSpace(m.Symbol) == "" {
+		return false
+	}
+	if len(m.Deliverables) == 0 {
+		return false
+	}
+	if strings.TrimSpace(m.Multiplier) == "" {
+		return false
+	}
+	return true
+}
+
+// mergeContractMeta overlays detail metadata onto a bulk list row, letting non-empty
+// detail fields win while preserving list fields the detail response omits.
+func mergeContractMeta(list, detail optionContractMeta) optionContractMeta {
+	out := list
+	if detail.ID != "" {
+		out.ID = detail.ID
+	}
+	if detail.Symbol != "" {
+		out.Symbol = detail.Symbol
+	}
+	if detail.Name != "" {
+		out.Name = detail.Name
+	}
+	if detail.Status != "" {
+		out.Status = detail.Status
+	}
+	if detail.RootSymbol != "" {
+		out.RootSymbol = detail.RootSymbol
+	}
+	if detail.UnderlyingSymbol != "" {
+		out.UnderlyingSymbol = detail.UnderlyingSymbol
+	}
+	if detail.ExpirationDate != "" {
+		out.ExpirationDate = detail.ExpirationDate
+	}
+	if detail.Type != "" {
+		out.Type = detail.Type
+	}
+	if detail.Style != "" {
+		out.Style = detail.Style
+	}
+	if detail.StrikePrice != "" {
+		out.StrikePrice = detail.StrikePrice
+	}
+	if detail.Multiplier != "" {
+		out.Multiplier = detail.Multiplier
+	}
+	if detail.Size != "" {
+		out.Size = detail.Size
+	}
+	if detail.OpenInterest != nil {
+		out.OpenInterest = detail.OpenInterest
+	}
+	if detail.OpenInterestDate != "" {
+		out.OpenInterestDate = detail.OpenInterestDate
+	}
+	if detail.ClosePrice != nil {
+		out.ClosePrice = detail.ClosePrice
+	}
+	if detail.ClosePriceDate != "" {
+		out.ClosePriceDate = detail.ClosePriceDate
+	}
+	if detail.PPIND != nil {
+		out.PPIND = detail.PPIND
+	}
+	if detail.Tradable != nil {
+		out.Tradable = detail.Tradable
+	}
+	if len(detail.Deliverables) > 0 {
+		out.Deliverables = detail.Deliverables
+	}
+	return out
 }
 
 // lookupContract fetches contract metadata by OCC symbol from the read-only Trading API.
@@ -1223,7 +1365,7 @@ type optionContractMeta struct {
 	ClosePrice       *string                   `json:"close_price"`
 	ClosePriceDate   string                    `json:"close_price_date"`
 	PPIND            *bool                     `json:"ppind"`
-	Tradable         bool                      `json:"tradable"`
+	Tradable         *bool                     `json:"tradable"`
 	Deliverables     []optionsdata.Deliverable `json:"deliverables,omitempty"`
 }
 

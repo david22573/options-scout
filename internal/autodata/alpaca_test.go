@@ -89,9 +89,9 @@ func TestAlpacaChainPaginationSplitPairAndNoLastSizeSubstitution(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"option_contracts": []map[string]any{
-				{"symbol": "PFE260717P00025500", "root_symbol": "PFE", "size": "100", "open_interest": "1200", "open_interest_date": "2026-07-05", "tradable": true},
-				{"symbol": "PFE260717P00025000", "root_symbol": "PFE", "size": "100", "open_interest": "1500", "open_interest_date": "2026-07-05", "tradable": true},
-				{"symbol": "PFE260717P00024500", "root_symbol": "PFE", "size": "100", "open_interest": "1800", "open_interest_date": "2026-07-05", "tradable": true},
+				{"symbol": "PFE260717P00025500", "root_symbol": "PFE", "status": "active", "multiplier": "100", "size": "100", "open_interest": "1200", "open_interest_date": "2026-07-05", "tradable": true, "deliverables": []map[string]any{{"type": "equity", "symbol": "PFE", "amount": "100", "allocation_percentage": "100"}}},
+				{"symbol": "PFE260717P00025000", "root_symbol": "PFE", "status": "active", "multiplier": "100", "size": "100", "open_interest": "1500", "open_interest_date": "2026-07-05", "tradable": true, "deliverables": []map[string]any{{"type": "equity", "symbol": "PFE", "amount": "100", "allocation_percentage": "100"}}},
+				{"symbol": "PFE260717P00024500", "root_symbol": "PFE", "status": "active", "multiplier": "100", "size": "100", "open_interest": "1800", "open_interest_date": "2026-07-05", "tradable": true, "deliverables": []map[string]any{{"type": "equity", "symbol": "PFE", "amount": "100", "allocation_percentage": "100"}}},
 			},
 		})
 	}))
@@ -233,6 +233,8 @@ func TestQuoteQualityGatesRejectStaleSkewedIndicativeAndMissingFields(t *testing
 		{"stale quote", func(l, s *optionsdata.Contract) { l.QuoteTimestamp = now.Add(-10 * time.Minute) }, "STALE_OPTION_QUOTE"},
 		{"unsynchronized legs", func(l, s *optionsdata.Contract) { s.QuoteTimestamp = now.Add(-120 * time.Second) }, "UNSYNCHRONIZED_LEG_QUOTES"},
 		{"indicative quote", func(l, s *optionsdata.Contract) { l.Indicative = true }, "INDICATIVE_QUOTE"},
+		{"not tradable", func(l, s *optionsdata.Contract) { f := false; l.Tradable = &f }, "NOT_TRADABLE"},
+		{"inactive contract", func(l, s *optionsdata.Contract) { s.Status = "inactive" }, "CONTRACT_NOT_ACTIVE"},
 		{"missing quote size", func(l, s *optionsdata.Contract) { s.AskSize = 0 }, "MISSING_QUOTE_SIZE"},
 		{"missing daily volume", func(l, s *optionsdata.Contract) { l.VolumeKnown = false; l.LastTradeSize = 999 }, "MISSING_DAILY_VOLUME"},
 		{"missing open interest", func(l, s *optionsdata.Contract) { s.OpenInterestKnown = false }, "MISSING_OPEN_INTEREST"},

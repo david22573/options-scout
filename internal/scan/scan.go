@@ -12,6 +12,7 @@ import (
 	"github.com/davidmiguel22573/options-scout/internal/autodata"
 	"github.com/davidmiguel22573/options-scout/internal/config"
 	"github.com/davidmiguel22573/options-scout/internal/earnings"
+	"github.com/davidmiguel22573/options-scout/internal/optionsdata"
 	"github.com/davidmiguel22573/options-scout/internal/packet"
 	"github.com/davidmiguel22573/options-scout/internal/replay"
 	"github.com/davidmiguel22573/options-scout/internal/risk"
@@ -39,7 +40,11 @@ type Options struct {
 	Shortlist      bool
 	AccountState   *risk.AccountState
 	ExposureEvents []risk.ExposureEvent
-	Earnings       earnings.Provider
+	// Optional live CLI source paths: when set on an unpinned live scan, exposure is reloaded
+	// at the final publication cutoff so fills appended during the scan are not missed.
+	AccountStatePath string
+	LedgerPath       string
+	Earnings         earnings.Provider
 }
 
 // ForecastMetrics holds validated out-of-sample metrics or explicit null unverified status.
@@ -227,6 +232,11 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 	if dir == "" {
 		dir = "both"
 	}
+	switch dir {
+	case "both", "call", "calls", "put", "puts":
+	default:
+		return ScanReport{}, fmt.Errorf("invalid direction %q (expected both, call, or put)", opts.Direction)
+	}
 
 	dteMin := cfg.Filters.MinDTEDebit
 	dteMax := cfg.Filters.MaxDTEDebit
@@ -248,7 +258,7 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 	}
 
 	report := ScanReport{
-		AsOf:            asOf.Format(time.RFC3339),
+		AsOf:            asOf.Format(time.RFC3339Nano),
 		Decision:        strategies.DecisionWait,
 		Direction:       dir,
 		DTEMin:          dteMin,
@@ -285,11 +295,15 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 	}
 
 	type symResult struct {
-		evaluatedAt time.Time
-		cov         SymbolCoverage
-		candidates  []ScanCandidate
-		shortlist   []ShortlistCandidate
-		dataGaps    []string
+		evaluatedAt    time.Time
+		hasBuilt       bool
+		built          autodata.BuildResult
+		in             autodata.BuildInput
+		earningsPassed bool
+		cov            SymbolCoverage
+		candidates     []ScanCandidate
+		shortlist      []ShortlistCandidate
+		dataGaps       []string
 	}
 	results := make([]symResult, len(symbols))
 	sem := make(chan struct{}, concurrency)
@@ -483,24 +497,155 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 			}
 
 			results[i] = symResult{
-				evaluatedAt: built.Readiness.Clock.Now,
-				cov:         cov,
-				candidates:  cands,
-				shortlist:   shortlist,
-				dataGaps:    gaps,
+				evaluatedAt:    built.Readiness.Clock.Now,
+				hasBuilt:       true,
+				built:          built,
+				in:             in,
+				earningsPassed: earningsPassed,
+				cov:            cov,
+				candidates:     cands,
+				shortlist:      shortlist,
+				dataGaps:       gaps,
 			}
 		}(idx, sym)
 	}
 	wg.Wait()
 
-	// A later symbol can report a close while earlier symbols are waiting
-	// for the scan to finish. Keep their original session for diagnostics.
-	var finalSession string
+	// A live unpinned scan is published at ONE verified completion cutoff. A failed,
+	// zero or regressing final clock fails closed; every row is then re-gated against
+	// that cutoff and the final account/exposure snapshot before publication.
+	finalSession := ""
+	clockUnavailable := false
+	var finalClock *autodata.ClockInfo
 	if buildAsOf.IsZero() {
+		var maxTrusted time.Time
 		for _, r := range results {
-			if r.evaluatedAt.After(asOf) || (r.evaluatedAt.Equal(asOf) && r.cov.Session != string(autodata.SessionRegular)) {
-				asOf, finalSession = r.evaluatedAt, r.cov.Session
+			if r.hasBuilt && r.built.Readiness.Clock.UsedProviderClock && !r.built.Readiness.Clock.Now.IsZero() {
+				if r.built.Readiness.Clock.Now.After(maxTrusted) {
+					maxTrusted = r.built.Readiness.Clock.Now
+				}
 			}
+		}
+		if opts.Provider == nil {
+			clockUnavailable = true
+		} else if clock, err := opts.Provider.MarketClock(); err != nil || clock == nil || clock.Timestamp.IsZero() || (!maxTrusted.IsZero() && clock.Timestamp.Before(maxTrusted)) {
+			clockUnavailable = true
+		} else {
+			finalClock = clock
+			asOf = clock.Timestamp
+			finalSession = string(autodata.ClassifySessionAt(asOf, clock))
+			if finalSession == string(autodata.SessionUnknown) {
+				clockUnavailable = true
+			}
+		}
+		if clockUnavailable {
+			finalSession = string(autodata.SessionUnknown)
+		}
+
+		// Reload account/ledger files at the publication cutoff when the CLI supplied
+		// paths, so a fill appended during the scan cannot be missed. Unreadable
+		// sources fail closed instead of silently becoming zero exposure.
+		reloaded := true
+		tradeDate := asOf.In(optionsdata.ExchangeLocation()).Format("2006-01-02")
+		if opts.AccountStatePath != "" {
+			st, err := risk.LoadAccountState(opts.AccountStatePath)
+			if err != nil {
+				reloaded = false
+				exposure = risk.ExposureSnapshot{StateValid: false, ReasonCode: "ACCOUNT_STATE_RELOAD_FAILED", LedgerSource: opts.AccountStatePath, TradeDate: tradeDate}
+			} else {
+				opts.AccountState = st
+			}
+		}
+		if opts.LedgerPath != "" {
+			evs, err := risk.LoadExposureEvents(opts.LedgerPath)
+			if err != nil {
+				reloaded = false
+				exposure = risk.ExposureSnapshot{StateValid: false, ReasonCode: "EXPOSURE_LEDGER_RELOAD_FAILED", LedgerSource: opts.LedgerPath, TradeDate: tradeDate}
+			} else {
+				opts.ExposureEvents = evs
+			}
+		}
+		if reloaded {
+			exposure = risk.ComputeExposure(opts.AccountState, opts.ExposureEvents, asOf)
+		}
+		limitCheck = risk.BuildDailyLimitCheck(exposure, cfg.Account)
+		report.Exposure = exposure
+		report.AsOf = asOf.Format(time.RFC3339Nano)
+		preRankErr = nil
+		switch {
+		case !exposure.StateValid:
+			preRankErr = fmt.Errorf("%s", exposure.ReasonCode)
+		case clockUnavailable:
+			preRankErr = fmt.Errorf("MARKET_CLOCK_UNAVAILABLE")
+		default:
+			preRankErr = limitCheck.CanAcceptNewTrade()
+		}
+	}
+
+	// Rebuild live rows from captured pair evidence at the publication cutoff so every
+	// time-dependent gate, exposure reason, bucket and shortlist decision shares one
+	// cutoff and one final exposure snapshot.
+	if buildAsOf.IsZero() {
+		nowity := asOf
+		_ = nowity
+		var closeOverride *time.Time
+		if finalClock != nil && !finalClock.NextClose.IsZero() {
+			nc := finalClock.NextClose
+			closeOverride = &nc
+		}
+		for idx := range results {
+			r := &results[idx]
+			if !r.hasBuilt {
+				if clockUnavailable {
+					r.cov.ReasonCodes = uniqueStrings(append(r.cov.ReasonCodes, "MARKET_CLOCK_UNAVAILABLE"))
+				}
+				continue
+			}
+			var blocks []string
+			for _, code := range r.built.Readiness.Reasons {
+				switch code {
+				case "MARKET_CLOCK_UNAVAILABLE", "WAIT_FOR_MARKET_OPEN", "PREMARKET_SESSION", "STALE_DATA", "UNDERLYING_SNAPSHOT_INCOMPLETE":
+					continue
+				}
+				blocks = append(blocks, code)
+			}
+			if clockUnavailable {
+				blocks = append(blocks, "MARKET_CLOCK_UNAVAILABLE")
+			} else {
+				switch autodata.MarketSession(finalSession) {
+				case autodata.SessionClosed, autodata.SessionAfterHours:
+					blocks = append(blocks, "WAIT_FOR_MARKET_OPEN")
+				case autodata.SessionPremarket:
+					blocks = append(blocks, "PREMARKET_SESSION", "WAIT_FOR_MARKET_OPEN")
+				case autodata.SessionUnknown:
+					blocks = append(blocks, "MARKET_CLOCK_UNAVAILABLE")
+				}
+			}
+			freshness := autodata.FreshnessAt(r.built.Readiness.Clock.QuoteTimestamp, asOf)
+			switch freshness {
+			case autodata.FreshnessStale:
+				blocks = append(blocks, "STALE_DATA")
+			case autodata.FreshnessIncomplete:
+				blocks = append(blocks, "UNDERLYING_SNAPSHOT_INCOMPLETE")
+			}
+			complete := r.built.Readiness.OptionChainsLoaded && !r.built.ChainPartial && r.built.Readiness.HasQuote
+			symShortlistEligible := opts.Shortlist && complete && len(blocks) == 0 && r.earningsPassed
+			var cands []ScanCandidate
+			var shortlist []ShortlistCandidate
+			for _, ev := range r.built.Evaluations {
+				rev := autodata.ReevaluateAt(ev, r.in, cfg, asOf, closeOverride)
+				sc := toScanCandidate(rev, blocks, r.built.ChainPartial, exposure, limitCheck)
+				cands = append(cands, sc)
+				if symShortlistEligible && isShortlistEligibleEvaluation(rev) {
+					shortlist = append(shortlist, toShortlistCandidate(rev))
+				}
+			}
+			r.candidates = cands
+			r.shortlist = shortlist
+			r.cov.Complete = complete
+			r.cov.Session = finalSession
+			r.cov.DataFreshness = string(freshness)
+			r.cov.ReasonCodes = uniqueStrings(append(append([]string{}, r.built.ReasonCodes...), blocks...))
 		}
 	}
 
@@ -512,19 +657,6 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 	var allResearch, allRejected, allQualified []ScanCandidate
 	var allShortlist []ShortlistCandidate
 	for _, r := range results {
-		if r.cov.Session == string(autodata.SessionRegular) && finalSession != "" && finalSession != string(autodata.SessionRegular) {
-			code := "WAIT_FOR_MARKET_OPEN"
-			if finalSession == string(autodata.SessionUnknown) {
-				code = "MARKET_CLOCK_UNAVAILABLE"
-			}
-			r.shortlist = nil
-			r.cov.ReasonCodes = uniqueStrings(append(r.cov.ReasonCodes, code))
-			for i := range r.candidates {
-				c := &r.candidates[i]
-				c.Bucket = "REJECTED"
-				c.ReasonCodes = uniqueStrings(append(c.ReasonCodes, code))
-			}
-		}
 		report.Coverage.SymbolsRequested++
 		if r.cov.Complete {
 			report.Coverage.SymbolsComplete++
@@ -557,14 +689,11 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 	report.DataGaps = append(report.DataGaps, "no validated out-of-sample historical option-quote forecast attached: all forecast metrics remain null/UNVERIFIED and decision stays WAIT")
 	report.DataGaps = uniqueStrings(report.DataGaps)
 
-	// Recheck the pre-ranking exposure gate through the final evaluation.
+	// Live exposure and preRankErr were rebuilt from the final cutoff above;
+	// pinned/replay scans keep the initial deterministic gate.
 	if buildAsOf.IsZero() {
-		exposure = risk.ComputeExposure(opts.AccountState, opts.ExposureEvents, asOf)
 		report.Exposure = exposure
 		report.AsOf = asOf.Format(time.RFC3339Nano)
-		if !exposure.StateValid {
-			preRankErr = fmt.Errorf("%s", exposure.ReasonCode)
-		}
 	}
 	if preRankErr != nil {
 		report.WaitReason = fmt.Sprintf("exposure gate blocked trading: %s", preRankErr.Error())
@@ -981,6 +1110,18 @@ func RenderMarkdown(r ScanReport) string {
 	sb.WriteString(fmt.Sprintf("- **Exposure:** valid=%t mode=`%s` day=$%.2f open=$%.2f positions=%d\n\n",
 		r.Exposure.StateValid, r.Exposure.StateMode, r.Exposure.CurrentDayRiskUSD, r.Exposure.CurrentOpenRiskUSD, r.Exposure.CurrentOpenPositions))
 
+	if len(r.Coverage.PerSymbolStatus) > 0 {
+		sb.WriteString("## Per-Symbol Coverage\n\n")
+		for _, st := range r.Coverage.PerSymbolStatus {
+			reasons := st.ReasonCodes
+			if len(reasons) > 8 {
+				reasons = reasons[:8]
+			}
+			sb.WriteString(fmt.Sprintf("- **%s**: complete=%t session=`%s` freshness=`%s` chain=`%s` reasons=`%s`\n",
+				st.Symbol, st.Complete, st.Session, st.DataFreshness, st.ChainCoverage, strings.Join(reasons, "`, `")))
+		}
+		sb.WriteString("\n")
+	}
 	if len(r.Qualified) > 0 {
 		sb.WriteString("## Qualified Candidates\n\n")
 		for _, c := range r.Qualified {

@@ -53,6 +53,12 @@ type CandidateEvaluation struct {
 	Score               float64                  `json:"score"`
 	LongStrikeMilli     int64                    `json:"-"`
 	ShortStrikeMilli    int64                    `json:"-"`
+
+	// Unexported capture of the original pair evidence so live scans can rerun
+	// time-dependent gates against a later publication cutoff.
+	longContract    optionsdata.Contract
+	shortContract   optionsdata.Contract
+	underlyingPrice float64
 }
 
 type BuildResult struct {
@@ -100,7 +106,7 @@ func BuildAutoPacket(provider Provider, cfg *config.Config, in BuildInput) (Buil
 	result := BuildResult{
 		Packet: packet.Packet{
 			Symbol:         symbol,
-			Timestamp:      now.Format(time.RFC3339),
+			Timestamp:      now.Format(time.RFC3339Nano),
 			AccountMaxRisk: in.MaxRisk,
 			TradeWindow:    chooseTradeWindow(in.DTEMin, in.DTEMax),
 			DTEMin:         in.DTEMin,
@@ -165,19 +171,65 @@ func BuildAutoPacket(provider Provider, cfg *config.Config, in BuildInput) (Buil
 	}
 	// Apply a single evaluation clock to both legs, the underlying and the packet.
 	// A caller-supplied replay time stays fixed even during a slow fetch.
+	var closeOverride *time.Time
+	if result.Readiness.Clock.NextCloseTime != nil {
+		closeOverride = result.Readiness.Clock.NextCloseTime
+	}
 	if in.AsOf.IsZero() {
 		before := result.Readiness.Clock
 		after := resolveMarketClock(provider, quoteTS)
+		recordFetchedChain := func() {
+			if err == nil && chain != nil && len(chain.Contracts) > 0 {
+				result.Readiness.OptionChainsLoaded = true
+				result.ChainPartial = chain.Partial
+				result.ChainPartialReason = chain.PartialReason
+				result.ChainPagesFetched = chain.PagesFetched
+				if chain.CoverageStatus != "" {
+					result.ChainCoverage = chain.CoverageStatus
+				} else if chain.Partial {
+					result.ChainCoverage = "PARTIAL"
+				} else {
+					result.ChainCoverage = "COMPLETE"
+				}
+			}
+		}
 		if !after.UsedProviderClock || (before.UsedProviderClock && after.Now.Before(before.Now)) {
 			// A local fallback cannot confirm that a previously open session
 			// is still trading (especially on an unscheduled close).
+			recordFetchedChain()
 			after.Session = SessionUnknown
 			after.IsMarketOpen = false
 			after.NextOpenTime, after.NextCloseTime = nil, nil
 			result.Readiness.Clock = after
 			result.Fatal = true
 			result.WaitReason = "market clock unavailable or regressed during chain fetch"
+			result.Readiness.Reasons = append(result.Readiness.Reasons, "COMPUTATION_SKIPPED_CLOCK_UNAVAILABLE")
 			return finalizeBuildResult(addReason(result, "MARKET_CLOCK_UNAVAILABLE")), nil
+		}
+		ny := optionsdata.ExchangeLocation()
+		if before.UsedProviderClock && before.Now.In(ny).Format(time.DateOnly) != after.Now.In(ny).Format(time.DateOnly) {
+			// Date-bounded acquisition may already have used the wrong exchange date.
+			recordFetchedChain()
+			after.Session = SessionUnknown
+			after.IsMarketOpen = false
+			result.Readiness.Clock = after
+			result.Fatal = true
+			result.WaitReason = "exchange date changed during chain fetch"
+			return finalizeBuildResult(addReason(result, "EXCHANGE_DATE_CHANGED")), nil
+		}
+		if before.UsedProviderClock && before.NextCloseTime != nil && after.NextCloseTime != nil {
+			beforeDate := before.NextCloseTime.In(ny).Format(time.DateOnly)
+			afterDate := after.Now.In(ny).Format(time.DateOnly)
+			afterCloseDate := after.NextCloseTime.In(ny).Format(time.DateOnly)
+			if beforeDate == afterDate && afterCloseDate != afterDate {
+				// Retain the trusted same-session close (e.g. an early-close day) when the
+				// provider has rolled NextClose to the following session.
+				closeOverride = before.NextCloseTime
+			} else {
+				closeOverride = after.NextCloseTime
+			}
+		} else if after.NextCloseTime != nil {
+			closeOverride = after.NextCloseTime
 		}
 		result.Readiness.Clock = after
 		now = after.Now
@@ -265,7 +317,7 @@ func BuildAutoPacket(provider Provider, cfg *config.Config, in BuildInput) (Buil
 		chain.UnderlyingLast = quote.Last
 	}
 
-	evals, candidates, candidateReasons := evaluateAllVerticals(chain, quote.Last, in, cfg, now, result.Readiness.Clock.NextCloseTime, provider.Name())
+	evals, candidates, candidateReasons := evaluateAllVerticals(chain, quote.Last, in, cfg, now, closeOverride, provider.Name())
 	result.Evaluations = evals
 	result.ReasonCodes = append(result.ReasonCodes, candidateReasons...)
 	result.Packet.OptionCandidates = candidates
@@ -598,9 +650,19 @@ func evaluatePair(
 		QuoteFeedProvenance: feedProvenance,
 		LongStrikeMilli:     longMilli,
 		ShortStrikeMilli:    shortMilli,
+		longContract:        long,
+		shortContract:       short,
+		underlyingPrice:     price,
 	}
 
-	// 1. Standard 100-share deliverable check.
+	// 1. Standard 100-share deliverable check and explicit contract tradability/status.
+	if long.Tradable != nil && !*long.Tradable || short.Tradable != nil && !*short.Tradable {
+		reasons = append(reasons, "NOT_TRADABLE")
+	}
+	if st := strings.ToLower(strings.TrimSpace(long.Status)); st != "" && st != "active" ||
+		strings.ToLower(strings.TrimSpace(short.Status)) != "" && strings.ToLower(strings.TrimSpace(short.Status)) != "active" {
+		reasons = append(reasons, "CONTRACT_NOT_ACTIVE")
+	}
 	if ok, r := optionsdata.IsStandard100ShareContract(long, cfg.Filters.RequireStandardDeliverable); !ok {
 		reasons = append(reasons, r)
 	}
@@ -694,6 +756,71 @@ func evaluatePair(
 	ev.Reasons = uniqueStrings(reasons)
 	ev.Passed = len(ev.Reasons) == 0 && ev.Pricing != nil
 	return ev
+}
+
+// ClassifySessionAt exposes the provider-clock session classification for a scan
+// publication cutoff without duplicating timezone/holiday logic.
+func ClassifySessionAt(now time.Time, info *ClockInfo) MarketSession {
+	return classifySession(now, info)
+}
+
+// FreshnessAt exposes quote freshness relative to a publication cutoff.
+func FreshnessAt(ts, now time.Time) DataFreshnessStatus {
+	return freshnessFromTimestamp(ts, now)
+}
+
+// ReevaluateAt reruns every time-dependent gate of a captured candidate pair at a
+// later (or pinned) cutoff. The original contracts and underlying price are kept
+// unexported on CandidateEvaluation, so no prices or evidence are refetched.
+// An explicit as-of/replay call must pass the same cutoff used to build the row
+// (the result is then deterministic and identical).
+func ReevaluateAt(ev CandidateEvaluation, in BuildInput, cfg *config.Config, asOf time.Time, closeOverride *time.Time) CandidateEvaluation {
+	if cfg == nil {
+		cfg = config.Default()
+	}
+	long, short := ev.longContract, ev.shortContract
+	if long.EffectiveID() == "" || short.EffectiveID() == "" || asOf.IsZero() {
+		return ev
+	}
+	price := ev.underlyingPrice
+	exp := long.Expiration
+	if exp.IsZero() {
+		if parsed, err := time.ParseInLocation("2006-01-02", ev.Candidate.Expiration, optionsdata.ExchangeLocation()); err == nil {
+			exp = parsed
+		}
+	}
+	maxRisk := in.MaxRisk
+	if maxRisk <= 0 {
+		maxRisk = cfg.Account.MaxRiskPerTrade
+	}
+	if cfg.Account.MaxRiskPerTrade > 0 && maxRisk > cfg.Account.MaxRiskPerTrade {
+		maxRisk = cfg.Account.MaxRiskPerTrade
+	}
+	maxRiskCents, maxRiskErr := risk.MoneyCentsPositive(maxRisk, "max_risk")
+	costs := risk.CostSchedule{
+		Known:               cfg.Fees.Known,
+		CommissionPerLeg:    cfg.Fees.CommissionPerLeg,
+		RegulatoryFeePerLeg: cfg.Fees.RegulatoryFeePerLeg,
+		EntrySlippagePerLeg: cfg.Fees.EntrySlippagePerLeg,
+		ExitSlippagePerLeg:  cfg.Fees.ExitSlippagePerLeg,
+		SlippageAssumption:  cfg.Fees.SlippageAssumption,
+	}
+	dte := optionsdata.CalendarDTE(asOf, exp)
+	expiredOrOutOfRange := exp.IsZero() || optionsdata.IsContractExpired(asOf, exp, closeOverride) || dte < in.DTEMin || dte > in.DTEMax
+	isCall := ev.Candidate.StrategyHint == packet.StrategyCallDebit
+	longMilli, shortMilli := int64(0), int64(0)
+	if lm, err := risk.StrikeMilli(long.Strike); err == nil {
+		longMilli = lm
+	}
+	if sm, err := risk.StrikeMilli(short.Strike); err == nil {
+		shortMilli = sm
+	}
+	out := evaluatePair(ev.Symbol, long, short, longMilli, shortMilli, isCall, exp, dte, price, maxRiskCents, maxRiskErr, costs, in, cfg, asOf, ev.QuoteSource)
+	if expiredOrOutOfRange {
+		out.Reasons = uniqueStrings(append(out.Reasons, "EXPIRATION_OUT_OF_RANGE"))
+		out.Passed = false
+	}
+	return out
 }
 
 func candidateEvalLess(a, b CandidateEvaluation) bool {
@@ -934,10 +1061,17 @@ func relativeVolume(quoteVolume, relVolume float64, daily, intraday []marketdata
 }
 
 func premarketDirection(daily, intraday []marketdata.Candle) string {
-	if len(daily) < 2 || len(intraday) == 0 {
+	if len(daily) == 0 || len(intraday) == 0 {
 		return "UNKNOWN"
 	}
-	prevClose := daily[len(daily)-2].Close
+	prevDate, ok := previousTradingDate(intraday[0].Time)
+	if !ok {
+		return "UNKNOWN"
+	}
+	prevClose, ok := closeOnSessionDate(daily, prevDate, intraday[0].Time.Add(time.Hour))
+	if !ok {
+		return "UNKNOWN"
+	}
 	firstOpen := intraday[0].Open
 	return directionFromPrices(firstOpen, prevClose)
 }
@@ -969,15 +1103,47 @@ func loadBenchmark(provider Provider, symbol string) benchmark {
 	return benchmark{quote, daily}
 }
 
+func previousTradingDate(now time.Time) (string, bool) {
+	ny := optionsdata.ExchangeLocation()
+	t := now.In(ny)
+	for i := 0; i < 15; i++ {
+		t = t.AddDate(0, 0, -1)
+		if t.Weekday() == time.Saturday || t.Weekday() == time.Sunday || optionsdata.IsMarketHoliday(t) {
+			continue
+		}
+		return t.Format(time.DateOnly), true
+	}
+	return "", false
+}
+
+func closeOnSessionDate(daily []marketdata.Candle, date string, cutoff time.Time) (float64, bool) {
+	ny := optionsdata.ExchangeLocation()
+	for _, bar := range daily {
+		if bar.Close <= 0 || bar.Time.IsZero() || bar.Time.After(cutoff) {
+			continue
+		}
+		if bar.Time.In(ny).Format(time.DateOnly) == date {
+			return bar.Close, true
+		}
+	}
+	return 0, false
+}
+
 func (b benchmark) direction(cutoff time.Time) string {
 	if b.quote == nil || freshnessFromTimestamp(b.quote.Timestamp, cutoff) != FreshnessFresh {
 		return "UNKNOWN"
 	}
-	daily := barsThrough(b.daily, cutoff)
-	if len(daily) < 2 {
+	// Compare against the previous completed exchange session by date; never assume
+	// the second-to-last row is that session when today's bar is absent.
+	prevDate, ok := previousTradingDate(cutoff)
+	if !ok {
 		return "UNKNOWN"
 	}
-	return directionFromPrices(b.quote.Last, daily[len(daily)-2].Close)
+	base, ok := closeOnSessionDate(b.daily, prevDate, cutoff)
+	if !ok {
+		return "UNKNOWN"
+	}
+	return directionFromPrices(b.quote.Last, base)
 }
 
 func directionFromPrices(current, base float64) string {
@@ -1080,7 +1246,7 @@ func finalizeBuildResult(result BuildResult) BuildResult {
 		e.Close = *clock.NextCloseTime
 	}
 	result.Packet.Evidence = e
-	result.Readiness.RecommendationAllowed = recommendationAllowed(result.Readiness, result.ChainPartial)
+	result.Readiness.RecommendationAllowed = !result.Fatal && recommendationAllowed(result.Readiness, result.ChainPartial)
 	return dedupeReasons(result)
 }
 

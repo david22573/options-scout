@@ -1182,31 +1182,45 @@ func runAutoPlanWithProvider(provider autodata.Provider, cfg *config.Config, sym
 		decision = "WAIT_FOR_MARKET_OPEN"
 		reason = "premarket is not a live entry window"
 	}
+	untrusted := built.Fatal ||
+		built.Readiness.Clock.DataFreshness != autodata.FreshnessFresh ||
+		!built.Readiness.OpeningRangeAvailable ||
+		!built.Readiness.VWAPAvailable ||
+		built.ChainPartial
 	if built.Readiness.Clock.DataFreshness == autodata.FreshnessIncomplete {
 		decision = "WAIT_FOR_MARKET_OPEN"
 		reason = "underlying snapshot incomplete"
 	}
-	if built.Packet.Bias == packet.BiasBullish {
-		decision = "WATCH_CALL"
-		reason = "bullish plan only; confirm at the open"
-	}
-	if built.Packet.Bias == packet.BiasBearish {
-		decision = "WATCH_PUT"
-		reason = "bearish plan only; confirm at the open"
-	}
-	hasCall := false
-	hasPut := false
-	for _, candidate := range built.Packet.OptionCandidates {
-		if candidate.StrategyHint == packet.StrategyCallDebit {
-			hasCall = true
+	if untrusted {
+		// Incomplete or untrusted inputs take terminal precedence: never emit a
+		// directional watch plan (especially WATCH_BOTH) from missing evidence.
+		if decision != "IGNORE" || built.Readiness.Clock.Session == autodata.SessionRegular || built.Readiness.Clock.Session == autodata.SessionPremarket {
+			decision = "WAIT_FOR_MARKET_OPEN"
+			reason = "data incomplete or untrusted: " + strings.Join(built.Readiness.Reasons, ",")
 		}
-		if candidate.StrategyHint == packet.StrategyPutDebit {
-			hasPut = true
+	} else {
+		if built.Packet.Bias == packet.BiasBullish {
+			decision = "WATCH_CALL"
+			reason = "bullish plan only; confirm at the open"
 		}
-	}
-	if hasCall && hasPut && built.Packet.Bias == packet.BiasUnknown {
-		decision = "WATCH_BOTH"
-		reason = "both call and put structures are available; wait for opening confirmation"
+		if built.Packet.Bias == packet.BiasBearish {
+			decision = "WATCH_PUT"
+			reason = "bearish plan only; confirm at the open"
+		}
+		hasCall := false
+		hasPut := false
+		for _, candidate := range built.Packet.OptionCandidates {
+			if candidate.StrategyHint == packet.StrategyCallDebit {
+				hasCall = true
+			}
+			if candidate.StrategyHint == packet.StrategyPutDebit {
+				hasPut = true
+			}
+		}
+		if hasCall && hasPut && built.Packet.Bias == packet.BiasUnknown {
+			decision = "WATCH_BOTH"
+			reason = "both call and put structures are available; wait for opening confirmation"
+		}
 	}
 	if built.Readiness.Clock.Session == autodata.SessionPremarket && decision != "IGNORE" {
 		decision = "WAIT_FOR_MARKET_OPEN"

@@ -142,18 +142,22 @@ func nextWeekdayOpen(start time.Time, loc *time.Location) time.Time {
 func classifySession(now time.Time, info *ClockInfo) MarketSession {
 	ny := optionsdata.ExchangeLocation()
 	t := now.In(ny)
-	if info != nil && info.IsOpen {
-		return SessionRegular
-	}
-	if t.Weekday() == time.Saturday || t.Weekday() == time.Sunday {
-		return SessionClosed
-	}
-	if optionsdata.IsMarketHoliday(t) {
-		return SessionClosed
-	}
+	weekend := t.Weekday() == time.Saturday || t.Weekday() == time.Sunday
+	holiday := optionsdata.IsMarketHoliday(t)
 	minutes := t.Hour()*60 + t.Minute()
 	closeTime := optionsdata.SessionCloseTime(t)
 	closeMinutes := closeTime.Hour()*60 + closeTime.Minute()
+	if info != nil && info.IsOpen {
+		// An explicit open flag cannot contradict the exchange calendar or clock:
+		// a weekend/holiday or out-of-hours "open" response is an inconsistent clock.
+		if weekend || holiday || minutes < 9*60+30 || minutes >= closeMinutes {
+			return SessionUnknown
+		}
+		return SessionRegular
+	}
+	if weekend || holiday {
+		return SessionClosed
+	}
 	switch {
 	case minutes >= 4*60 && minutes < 9*60+30:
 		return SessionPremarket

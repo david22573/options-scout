@@ -54,6 +54,7 @@ func newProvenanceFixture(t *testing.T, quoteFeed string, extraSnap map[string]a
 				"symbol": "PFE260717P00025000", "status": "active", "tradable": true,
 				"style": "american", "multiplier": "100", "size": "100",
 				"open_interest": "1500", "open_interest_date": "2026-07-05",
+				"deliverables": []map[string]any{{"type": "equity", "symbol": "PFE", "amount": "100", "allocation_percentage": "100"}},
 			}},
 		})
 	}))

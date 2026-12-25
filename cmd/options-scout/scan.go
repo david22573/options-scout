@@ -121,21 +121,23 @@ func scanCmd() *cobra.Command {
 			defer cancel()
 
 			res, err := scan.Run(ctx, scan.Options{
-				Symbols:        symbols,
-				SymbolMeta:     symbolMeta,
-				Provider:       provider,
-				Cfg:            effCfg,
-				ProfileMeta:    meta,
-				AsOf:           asOf,
-				Direction:      direction,
-				TopN:           topN,
-				Concurrency:    concurrency,
-				SymbolTimeout:  time.Duration(max(timeoutSec, 5)) * time.Second,
-				StrictQuotes:   meta != nil || replayDir != "",
-				Shortlist:      shortlist,
-				AccountState:   accountState,
-				ExposureEvents: exposureEvents,
-				Earnings:       earningsProv,
+				Symbols:          symbols,
+				SymbolMeta:       symbolMeta,
+				Provider:         provider,
+				Cfg:              effCfg,
+				ProfileMeta:      meta,
+				AsOf:             asOf,
+				Direction:        direction,
+				TopN:             topN,
+				Concurrency:      concurrency,
+				SymbolTimeout:    time.Duration(max(timeoutSec, 5)) * time.Second,
+				StrictQuotes:     meta != nil || replayDir != "",
+				Shortlist:        shortlist,
+				AccountState:     accountState,
+				ExposureEvents:   exposureEvents,
+				AccountStatePath: accountStatePath,
+				LedgerPath:       ledgerPath,
+				Earnings:         earningsProv,
 			})
 			if err != nil {
 				return err

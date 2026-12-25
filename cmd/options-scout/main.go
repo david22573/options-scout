@@ -32,7 +32,6 @@ import (
 	"github.com/davidmiguel22573/options-scout/internal/optionsdata"
 	"github.com/davidmiguel22573/options-scout/internal/packet"
 	"github.com/davidmiguel22573/options-scout/internal/report"
-	"github.com/davidmiguel22573/options-scout/internal/risk"
 	"github.com/davidmiguel22573/options-scout/internal/scanner"
 	"github.com/davidmiguel22573/options-scout/internal/strategies"
 )
@@ -272,7 +271,7 @@ func recommendCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "recommend",
-		Short: "[LEGACY HEURISTIC] Return a V1 heuristic spread or WAIT for a single symbol (excluded from validated rankings)",
+		Short: "[LEGACY HEURISTIC] Return diagnostic scores and WAIT for a single symbol (excluded from validated rankings)",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if symbol == "" {
 				return fmt.Errorf("--symbol is required")
@@ -334,6 +333,7 @@ func recommendCmd() *cobra.Command {
 				}
 			}
 
+			rec = legacyDiagnostic(rec)
 			fmt.Println(report.RenderRecommendation(rec))
 
 			// Auto-journal the recommendation.
@@ -427,6 +427,7 @@ func packetValidateCmd() *cobra.Command {
 }
 
 func recommendPacketCmd() *cobra.Command {
+	var paths exposurePaths
 	var (
 		packetPath string
 		maxRisk    float64
@@ -448,6 +449,7 @@ func recommendPacketCmd() *cobra.Command {
 			}
 
 			rec := packet.Recommend(p, packetPath, packet.SHA256(data), maxRisk, cfg)
+			rec = paths.enforce(rec, cfg, time.Now())
 			rendered := packet.RenderRecommendation(rec)
 			fmt.Println(rendered)
 
@@ -502,6 +504,7 @@ func recommendPacketCmd() *cobra.Command {
 	cmd.Flags().Float64Var(&maxRisk, "max-risk", 0, "Override max risk per trade (USD)")
 	cmd.Flags().StringVar(&cfgPath, "config", "", "Path to config YAML")
 	cmd.Flags().BoolVar(&noJournal, "no-journal", false, "Skip journaling for this run")
+	paths.flags(cmd)
 	return cmd
 }
 
@@ -751,6 +754,7 @@ func marketClockCmd() *cobra.Command {
 }
 
 func autoRecommendCmd() *cobra.Command {
+	var paths exposurePaths
 	var (
 		symbol        string
 		maxRisk       float64
@@ -768,7 +772,7 @@ func autoRecommendCmd() *cobra.Command {
 			if symbol == "" {
 				return fmt.Errorf("--symbol is required")
 			}
-			_, err := runAutoRecommend(symbol, maxRisk, dteMin, dteMax, cfgPath, premarketPlan, !noJournal, "")
+			_, err := runAutoRecommend(symbol, maxRisk, dteMin, dteMax, cfgPath, premarketPlan, !noJournal, "", paths)
 			return err
 		},
 	}
@@ -780,6 +784,7 @@ func autoRecommendCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&premarketPlan, "premarket-plan", false, "Allow premarket packet generation while still blocking live entries")
 	cmd.Flags().StringVar(&cfgPath, "config", "", "Path to config YAML")
 	cmd.Flags().BoolVar(&noJournal, "no-journal", false, "Skip journaling for this run")
+	paths.flags(cmd)
 	return cmd
 }
 
@@ -875,6 +880,7 @@ func morningReadyCmd() *cobra.Command {
 }
 
 func autoWatchlistCmd() *cobra.Command {
+	var paths exposurePaths
 	var (
 		symbols string
 		maxRisk float64
@@ -891,8 +897,9 @@ func autoWatchlistCmd() *cobra.Command {
 			if len(parsed) == 0 {
 				return fmt.Errorf("--symbols is required")
 			}
+			fmt.Println("Independent alternatives evaluated against confirmed exposure. Recommendations do not reserve risk.")
 			for _, symbol := range parsed {
-				rec, err := runAutoRecommend(symbol, maxRisk, dteMin, dteMax, cfgPath, false, true, "")
+				rec, err := runAutoRecommend(symbol, maxRisk, dteMin, dteMax, cfgPath, false, true, "", paths)
 				if err != nil {
 					return err
 				}
@@ -907,6 +914,7 @@ func autoWatchlistCmd() *cobra.Command {
 	cmd.Flags().IntVar(&dteMin, "dte-min", 1, "Minimum DTE")
 	cmd.Flags().IntVar(&dteMax, "dte-max", 7, "Maximum DTE")
 	cmd.Flags().StringVar(&cfgPath, "config", "", "Path to config YAML")
+	paths.flags(cmd)
 	return cmd
 }
 
@@ -924,7 +932,7 @@ func envCheckCmd() *cobra.Command {
 
 // ─── Internal helpers ──────────────────────────────────────────────────────
 
-func runAutoRecommend(symbol string, maxRisk float64, dteMin, dteMax int, cfgPath string, premarketPlan, journalEnabled bool, journalPath string) (packet.RecommendationResult, error) {
+func runAutoRecommend(symbol string, maxRisk float64, dteMin, dteMax int, cfgPath string, premarketPlan, journalEnabled bool, journalPath string, paths exposurePaths) (packet.RecommendationResult, error) {
 	cfg := loadCfg(cfgPath)
 	if maxRisk <= 0 {
 		maxRisk = cfg.Account.MaxRiskPerTrade
@@ -933,10 +941,10 @@ func runAutoRecommend(symbol string, maxRisk float64, dteMin, dteMax int, cfgPat
 	if err != nil {
 		return packet.RecommendationResult{}, err
 	}
-	return runAutoRecommendWithProvider(provider, cfg, symbol, maxRisk, dteMin, dteMax, premarketPlan, journalEnabled, journalPath)
+	return runAutoRecommendWithProvider(provider, cfg, symbol, maxRisk, dteMin, dteMax, premarketPlan, journalEnabled, journalPath, paths)
 }
 
-func runAutoRecommendWithProvider(provider autodata.Provider, cfg *config.Config, symbol string, maxRisk float64, dteMin, dteMax int, premarketPlan, journalEnabled bool, journalPath string) (packet.RecommendationResult, error) {
+func runAutoRecommendWithProvider(provider autodata.Provider, cfg *config.Config, symbol string, maxRisk float64, dteMin, dteMax int, premarketPlan, journalEnabled bool, journalPath string, paths exposurePaths) (packet.RecommendationResult, error) {
 	built, err := autodata.BuildAutoPacket(provider, cfg, autodata.BuildInput{
 		Symbol:  symbol,
 		MaxRisk: maxRisk,
@@ -974,31 +982,7 @@ func runAutoRecommendWithProvider(provider autodata.Provider, cfg *config.Config
 			rec.WaitReason = "market context mixed"
 		}
 	}
-	// Enforce DailyLimitCheck before final output when a non-WAIT recommendation is produced.
-	if rec.Decision != strategies.DecisionWait && cfg != nil {
-		checkRisk := rec.MaxRisk
-		if rec.AllInMaxRisk > 0 {
-			checkRisk = rec.AllInMaxRisk
-		}
-		riskCents, rerr := risk.MoneyCentsNonNegative(checkRisk, "trade_risk")
-		perTradeCents, _ := risk.MoneyCentsNonNegative(cfg.Account.MaxRiskPerTrade, "max_risk_per_trade")
-		maxDayCents, _ := risk.MoneyCentsNonNegative(cfg.Account.MaxRiskPerDay, "max_risk_per_day")
-		maxOpenCents, _ := risk.MoneyCentsNonNegative(cfg.Account.MaxOpenOptionRisk, "max_open_option_risk")
-		if maxOpenCents == 0 {
-			maxOpenCents = maxDayCents
-		}
-		dl := risk.DailyLimitCheck{
-			PerTradeMaxCents: perTradeCents,
-			MaxDayRiskCents:  maxDayCents,
-			MaxOpenRiskCents: maxOpenCents,
-		}
-		if rerr != nil || dl.CheckCents(riskCents, "") != nil {
-			rec.Decision = strategies.DecisionWait
-			rec.Grade = "WAIT"
-			rec.WaitReason = "configured risk limit exceeded"
-			rec.ReasonCodes = mergeReasonCodes(rec.ReasonCodes, []string{"RISK_LIMIT_EXCEEDED"})
-		}
-	}
+	rec = paths.enforce(rec, cfg, built.Readiness.Clock.Now)
 
 	rendered := packet.RenderRecommendation(rec)
 	fmt.Println(rendered)

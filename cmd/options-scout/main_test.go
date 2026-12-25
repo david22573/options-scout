@@ -70,7 +70,7 @@ func TestAutoRecommendAppendsPaperJournalRowWithPacketSHA(t *testing.T) {
 	}
 
 	cfg := config.Default()
-	rec, err := runAutoRecommendWithProvider(autodataTestProvider(), cfg, "QQQ", 50, 1, 7, false, true, "")
+	rec, err := runAutoRecommendWithProvider(autodataTestProvider(), cfg, "QQQ", 50, 1, 7, false, true, "", exposurePaths{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +116,7 @@ func TestAutoRecommendAfterHoursReturnsWaitForMarketOpen(t *testing.T) {
 		NextClose: now.Add(-5 * time.Hour),
 	}
 
-	rec, err := runAutoRecommendWithProvider(provider, cfg, "QQQ", 50, 1, 7, false, true, "")
+	rec, err := runAutoRecommendWithProvider(provider, cfg, "QQQ", 50, 1, 7, false, true, "", exposurePaths{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +154,7 @@ func TestAutoRecommendRegularSessionStaleDataReturnsWait(t *testing.T) {
 		NextClose: now.Add(2 * time.Hour),
 	}
 
-	rec, err := runAutoRecommendWithProvider(provider, cfg, "QQQ", 50, 1, 7, false, true, "")
+	rec, err := runAutoRecommendWithProvider(provider, cfg, "QQQ", 50, 1, 7, false, true, "", exposurePaths{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -280,7 +280,7 @@ func TestAutoRecommendNoJournalDoesNotCreateJournalFile(t *testing.T) {
 	}
 
 	cfg := config.Default()
-	rec, err := runAutoRecommendWithProvider(autodataTestProvider(), cfg, "QQQ", 50, 1, 7, false, false, "")
+	rec, err := runAutoRecommendWithProvider(autodataTestProvider(), cfg, "QQQ", 50, 1, 7, false, false, "", exposurePaths{})
 	if err != nil {
 		t.Fatal(err)
 	}

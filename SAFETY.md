@@ -21,3 +21,7 @@ This project is a research and recommendation assistant.
 ## All execution is manual.
 
 No order placement logic shall be added to this codebase.
+
+## Recommendation exposure
+
+`auto-recommend`, `auto-watchlist` and `recommend-packet` accept `--account-state` and `--ledger`. A directional paper result requires dated state, known round-trip costs and remaining day, portfolio, position and direction capacity. Watchlist results are independent alternatives. Journal entries never reserve risk. Legacy `recommend` has only midpoint risk and returns diagnostics with WAIT.

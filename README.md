@@ -74,6 +74,8 @@ Watchlists & ETF exemption: Watchlist YAML files support both legacy plain ticke
 
 Stage 1 shortlist mode: `scan --shortlist` preserves all hard gates (`decision: WAIT`, `qualified: []`, indicative quotes remain `REJECTED`), while emitting a strictly non-executable Stage 1 shortlist (`stage: STAGE1_SHORTLIST`, `executable: false`, `live_ready: false`) for candidates whose only remaining blocking reason is `INDICATIVE_QUOTE` and that require Stage 2 live OPRA/exposure verification.
 
+For the $50 small-account profile, the $15 risk cap leaves $12.84 after $2.16 round-trip fees. At whole-cent prices for a 100-share spread, a $0.12 conservative debit costs $14.16 all-in. A $0.13 debit costs $15.16 and fails the cap. The same bound applies to all three allowed widths ($0.50, $1 and $2). Passing this arithmetic alone does not establish liquidity or eligibility.
+
 Historical option bid/ask quotes are unavailable under the current credentials;
 forecast evaluation remains `WAIT` with null unverified metrics.
 

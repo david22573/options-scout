@@ -147,3 +147,80 @@ func TestSnapshotWithoutConfirmedLedgerIsUnknown(t *testing.T) {
 		t.Fatal("explicit paper baseline should work")
 	}
 }
+
+func TestAmbiguousLedgerInvalidatesSnapshot(t *testing.T) {
+	now := time.Date(2026, 7, 6, 16, 0, 0, 0, time.UTC)
+	state := &AccountState{Mode: "account_snapshot", UpdatedAt: now}
+	fill := ExposureEvent{EventID: "f", PositionID: "A", Symbol: "PFE", Direction: "CALL", Timestamp: now.Add(-time.Minute), Type: EventFill, RiskCents: 1200}
+	event := func(kind ExposureEventType) ExposureEvent {
+		e := fill
+		e.EventID = string(kind)
+		e.Type = kind
+		e.Timestamp = now
+		if kind == EventClose || kind == EventPendingCancel {
+			e.RiskCents = 0
+		}
+		return e
+	}
+	pending, cancel, close := event(EventPendingOpen), event(EventPendingCancel), event(EventClose)
+	for name, seq := range map[string][]ExposureEvent{
+		"pending overwrites fill": {fill, pending, cancel}, "second fill": {fill, event(EventFill)}, "cancel fill": {fill, cancel},
+		"orphan close": {close}, "orphan cancel": {cancel}, "close pending": {pending, close}, "reused position": {fill, close, event(EventFill)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := ComputeExposure(state, seq, now)
+			if s.StateValid || s.LedgerComplete || s.ReasonCode != "INVALID_LEDGER_TRANSITION" {
+				t.Fatal(s)
+			}
+		})
+	}
+	for name, change := range map[string]func(*ExposureEvent){
+		"missing event id": func(e *ExposureEvent) { e.EventID = "" }, "missing position id": func(e *ExposureEvent) { e.PositionID = " " },
+		"missing symbol": func(e *ExposureEvent) { e.Symbol = "" }, "missing time": func(e *ExposureEvent) { e.Timestamp = time.Time{} },
+		"blank direction": func(e *ExposureEvent) { e.Direction = "" }, "strategy instead of direction": func(e *ExposureEvent) { e.Direction = "CALL_DEBIT_SPREAD" },
+		"zero risk": func(e *ExposureEvent) { e.RiskCents = 0 }, "negative fee": func(e *ExposureEvent) { e.FeesCents = -1200 },
+		"overflow": func(e *ExposureEvent) { e.RiskCents = 1<<63 - 1; e.FeesCents = 1 }, "unknown type": func(e *ExposureEvent) { e.Type = "OTHER" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := fill
+			change(&e)
+			if s := ComputeExposure(state, []ExposureEvent{e}, now); s.StateValid || s.ReasonCode != "INVALID_LEDGER_EVENT" {
+				t.Fatal(s)
+			}
+		})
+	}
+	for name, change := range map[string]func(*ExposureEvent){
+		"conflicting duplicate": func(e *ExposureEvent) { e.EventID = fill.EventID },
+		"out of order":          func(e *ExposureEvent) { e.Timestamp = fill.Timestamp.Add(-time.Minute) },
+		"direction changed":     func(e *ExposureEvent) { e.Direction = "PUT" },
+		"symbol changed":        func(e *ExposureEvent) { e.Symbol = "QQQ" },
+		"legs changed":          func(e *ExposureEvent) { e.LongContractID = "other" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := close
+			change(&e)
+			if s := ComputeExposure(state, []ExposureEvent{fill, e}, now); s.StateValid || s.ReasonCode == "" {
+				t.Fatal(s)
+			}
+		})
+	}
+	future := fill
+	future.Timestamp = now.Add(time.Minute)
+	if s := ComputeExposure(state, []ExposureEvent{future}, now); s.StateValid {
+		t.Fatal("future rows cannot confirm broker exposure")
+	}
+}
+
+func TestRiskSumsCannotWrap(t *testing.T) {
+	at := time.Now()
+	a := ExposureEvent{EventID: "1", PositionID: "A", Symbol: "PFE", Direction: "PUT", Timestamp: at, Type: EventFill, RiskCents: 1<<63 - 1}
+	b := a
+	b.PositionID = "B"
+	b.EventID = "2"
+	if s := ComputeExposure(&AccountState{Mode: "account_snapshot", UpdatedAt: at}, []ExposureEvent{a, b}, at); s.StateValid {
+		t.Fatal("wrapped exposure")
+	}
+	if err := (DailyLimitCheck{MaxDayRiskCents: 1500, CurrentDayRiskCents: a.RiskCents}).CheckCents(1416, "PUT"); err == nil {
+		t.Fatal("wrapped limit")
+	}
+}

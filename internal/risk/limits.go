@@ -60,11 +60,11 @@ func (d DailyLimitCheck) CheckCents(newTradeRiskCents int64, direction string) e
 		return fmt.Errorf("PER_TRADE_LIMIT_EXCEEDED: trade risk $%.2f exceeds per-trade cap $%.2f",
 			CentsToDollars(newTradeRiskCents), CentsToDollars(d.PerTradeMaxCents))
 	}
-	if maxDay > 0 && curDay+newTradeRiskCents > maxDay {
+	if maxDay > 0 && newTradeRiskCents > maxDay-curDay {
 		return fmt.Errorf("DAILY_LIMIT_EXCEEDED: daily limit $%.2f would be exceeded (current $%.2f + new $%.2f)",
 			CentsToDollars(maxDay), CentsToDollars(curDay), CentsToDollars(newTradeRiskCents))
 	}
-	if maxOpen > 0 && curOpen+newTradeRiskCents > maxOpen {
+	if maxOpen > 0 && newTradeRiskCents > maxOpen-curOpen {
 		return fmt.Errorf("OPEN_RISK_LIMIT_EXCEEDED: open risk limit $%.2f would be exceeded (current $%.2f + new $%.2f)",
 			CentsToDollars(maxOpen), CentsToDollars(curOpen), CentsToDollars(newTradeRiskCents))
 	}

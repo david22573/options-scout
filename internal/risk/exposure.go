@@ -3,6 +3,7 @@ package risk
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"strings"
 	"time"
@@ -89,6 +90,7 @@ func LoadExposureEvents(path string) ([]ExposureEvent, error) {
 		return nil, err
 	}
 	out := make([]ExposureEvent, 0)
+	rawEvents := make(map[string]string)
 	lines := strings.Split(string(data), "\n")
 	for i, line := range lines {
 		line = strings.TrimSpace(line)
@@ -99,6 +101,10 @@ func LoadExposureEvents(path string) ([]ExposureEvent, error) {
 		if err := json.Unmarshal([]byte(line), &ev); err != nil {
 			return nil, fmt.Errorf("exposure ledger line %d: %w", i+1, err)
 		}
+		if prior, ok := rawEvents[ev.EventID]; ok && prior != line {
+			return nil, fmt.Errorf("exposure ledger line %d: conflicting event ID", i+1)
+		}
+		rawEvents[ev.EventID] = line
 		out = append(out, ev)
 	}
 	return out, nil
@@ -161,94 +167,90 @@ func ComputeExposure(state *AccountState, events []ExposureEvent, asOf time.Time
 		return snap
 	}
 
-	seenIDs := make(map[string]struct{}, len(events))
-	type posRecord struct {
-		direction string
-		riskCents int64
-		openDate  string
-		pending   bool
-		open      bool
-	}
-	positions := make(map[string]*posRecord)
-
+	// Position IDs identify a single lifecycle. Only a pending reservation
+	// may be replaced by a fill. Partial fills need a separate ledger model.
+	seen := make(map[string]ExposureEvent)
+	positions := make(map[string]ExposureEvent)
+	var last time.Time
 	var dayRiskCents int64
+	invalid := func(reason string) ExposureSnapshot {
+		snap.ReasonCode = reason
+		return snap
+	}
 	for _, ev := range events {
-		if !ev.Timestamp.IsZero() && ev.Timestamp.After(asOf) {
+		if ev.Timestamp.After(asOf) {
 			continue
 		}
-		if ev.EventID != "" {
-			if _, dup := seenIDs[ev.EventID]; dup {
-				snap.DuplicateEvents++
-				continue
+		if !validExposureEvent(ev) {
+			return invalid("INVALID_LEDGER_EVENT")
+		}
+		if prior, ok := seen[ev.EventID]; ok {
+			if prior != ev {
+				return invalid("CONFLICTING_LEDGER_EVENT")
 			}
-			seenIDs[ev.EventID] = struct{}{}
+			snap.DuplicateEvents++
+			continue
 		}
-		evDate := ev.Timestamp.In(ny).Format("2006-01-02")
-		totalCents := ev.RiskCents + ev.FeesCents
-		if totalCents < 0 {
-			totalCents = 0
+		if ev.Timestamp.Before(last) {
+			return invalid("OUT_OF_ORDER_LEDGER_EVENT")
 		}
-		posKey := strings.TrimSpace(ev.PositionID)
-		if posKey == "" {
-			posKey = fmt.Sprintf("%s|%s|%s", ev.Symbol, ev.LongContractID, ev.ShortContractID)
+		last = ev.Timestamp
+		seen[ev.EventID] = ev
+		prev, exists := positions[ev.PositionID]
+		if exists && (prev.Symbol != ev.Symbol || prev.Direction != ev.Direction ||
+			prev.LongContractID != ev.LongContractID || prev.ShortContractID != ev.ShortContractID) {
+			return invalid("LEDGER_IDENTITY_MISMATCH")
 		}
-		dir := strings.ToUpper(strings.TrimSpace(ev.Direction))
-
 		switch ev.Type {
-		case EventFill:
-			if existing, ok := positions[posKey]; ok && existing.pending && existing.openDate == tradeDate && dayRiskCents >= existing.riskCents {
-				dayRiskCents -= existing.riskCents
-			}
-			if evDate == tradeDate {
-				dayRiskCents += totalCents
-			}
-			positions[posKey] = &posRecord{
-				direction: dir,
-				riskCents: totalCents,
-				openDate:  evDate,
-				open:      true,
-				pending:   false,
-			}
-		case EventClose:
-			if pr, ok := positions[posKey]; ok {
-				pr.open = false
-				pr.pending = false
-			}
 		case EventPendingOpen:
-			if evDate == tradeDate {
-				dayRiskCents += totalCents
+			if exists {
+				return invalid("INVALID_LEDGER_TRANSITION")
 			}
-			positions[posKey] = &posRecord{
-				direction: dir,
-				riskCents: totalCents,
-				openDate:  evDate,
-				pending:   true,
-				open:      false,
+		case EventFill:
+			if exists && prev.Type != EventPendingOpen {
+				return invalid("INVALID_LEDGER_TRANSITION")
 			}
 		case EventPendingCancel:
-			if pr, ok := positions[posKey]; ok && pr.pending {
-				pr.pending = false
-				if pr.openDate == tradeDate && dayRiskCents >= pr.riskCents {
-					dayRiskCents -= pr.riskCents
-				}
+			if prev.Type != EventPendingOpen {
+				return invalid("INVALID_LEDGER_TRANSITION")
+			}
+		case EventClose:
+			if prev.Type != EventFill {
+				return invalid("INVALID_LEDGER_TRANSITION")
 			}
 		}
+		if prev.Type == EventPendingOpen && prev.Timestamp.In(ny).Format(time.DateOnly) == tradeDate {
+			dayRiskCents -= prev.RiskCents + prev.FeesCents
+		}
+		if ev.Timestamp.In(ny).Format(time.DateOnly) == tradeDate {
+			total := ev.RiskCents + ev.FeesCents
+			if total > math.MaxInt64-dayRiskCents {
+				return invalid("LEDGER_RISK_OVERFLOW")
+			}
+			dayRiskCents += total
+		}
+		positions[ev.PositionID] = ev
+	}
+	if len(seen) == 0 && state.Mode == "account_snapshot" {
+		return invalid("EXPOSURE_LEDGER_MISSING")
 	}
 
 	var openRiskCents int64
-	openCount := 0
-	pendingCount := 0
-	for _, pr := range positions {
-		if pr.open || pr.pending {
-			openRiskCents += pr.riskCents
-			openCount++
-			if pr.pending {
-				pendingCount++
-			}
-			if pr.direction != "" {
-				snap.DirectionCounts[pr.direction]++
-			}
+	openCount, pendingCount := 0, 0
+	for _, ev := range positions {
+		if ev.Type != EventFill && ev.Type != EventPendingOpen {
+			continue
 		}
+		total := ev.RiskCents + ev.FeesCents
+		if total > math.MaxInt64-openRiskCents {
+			return invalid("LEDGER_RISK_OVERFLOW")
+		}
+		openRiskCents += total
+		openCount++
+		if ev.Type == EventPendingOpen {
+			pendingCount++
+		}
+		snap.DirectionCounts[ev.Direction]++
 	}
 
 	snap.StateValid = true
@@ -260,6 +262,26 @@ func ComputeExposure(state *AccountState, events []ExposureEvent, asOf time.Time
 	snap.CurrentOpenPositions = openCount
 	snap.PendingPositions = pendingCount
 	return snap
+}
+
+func validExposureEvent(ev ExposureEvent) bool {
+	for _, id := range []string{ev.EventID, ev.PositionID, ev.Symbol} {
+		if id == "" || strings.TrimSpace(id) != id {
+			return false
+		}
+	}
+	if ev.Timestamp.IsZero() || (ev.Direction != "CALL" && ev.Direction != "PUT") ||
+		ev.RiskCents < 0 || ev.FeesCents < 0 || ev.RiskCents > math.MaxInt64-ev.FeesCents {
+		return false
+	}
+	switch ev.Type {
+	case EventPendingOpen, EventFill:
+		return ev.RiskCents > 0
+	case EventClose, EventPendingCancel:
+		return ev.RiskCents == 0 && ev.FeesCents == 0
+	default:
+		return false
+	}
 }
 
 // BuildDailyLimitCheck constructs an exact integer-cent DailyLimitCheck from an ExposureSnapshot and AccountConfig.

@@ -258,3 +258,21 @@ func TestAbsentSessionBarsCannotSupplySetup(t *testing.T) {
 		t.Fatalf("missing bars produced setup %+v", got.Packet)
 	}
 }
+
+func TestNoAllowedSpreadWidthIsDisclosed(t *testing.T) {
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, optionsdata.ExchangeLocation())
+	exp := time.Date(2027, 1, 8, 0, 0, 0, 0, time.UTC)
+	ch := &optionsdata.Chain{Symbol: "AAPL", Contracts: []optionsdata.Contract{
+		{Expiration: exp, OptionType: "call", Strike: 200},
+		{Expiration: exp, OptionType: "call", Strike: 202.50},
+	}}
+	evals, reasons := ResearchVerticals(ch, 201, now, config.SmallAccountProfile(), "alpaca")
+	if len(evals) != 0 || !hasReason(reasons, "NO_ALLOWED_SPREAD_WIDTH") || !hasReason(reasons, "NO_VALID_SPREADS") {
+		t.Fatalf("evals=%d reasons=%v", len(evals), reasons)
+	}
+	ch.Contracts = ch.Contracts[:1]
+	_, reasons = ResearchVerticals(ch, 201, now, config.SmallAccountProfile(), "alpaca")
+	if hasReason(reasons, "NO_ALLOWED_SPREAD_WIDTH") {
+		t.Fatal("a single strike has no pair to compare")
+	}
+}

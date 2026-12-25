@@ -404,6 +404,7 @@ func evaluateAllVerticals(chain *optionsdata.Chain, price float64, in BuildInput
 	}
 
 	var allEvals []CandidateEvaluation
+	widthExcluded := false
 	var reasons []string
 	seenPairs := make(map[string]struct{})
 
@@ -460,6 +461,7 @@ func evaluateAllVerticals(chain *optionsdata.Chain, price float64, in BuildInput
 						continue
 					}
 					if !allowedWidths[widthMilli] {
+						widthExcluded = true
 						continue
 					}
 
@@ -495,6 +497,9 @@ func evaluateAllVerticals(chain *optionsdata.Chain, price float64, in BuildInput
 		if in.TopN > 0 && len(passing) >= in.TopN {
 			break
 		}
+	}
+	if len(allEvals) == 0 && widthExcluded {
+		reasons = append(reasons, "NO_ALLOWED_SPREAD_WIDTH")
 	}
 	if len(passing) == 0 {
 		reasons = append(reasons, "NO_VALID_SPREADS")

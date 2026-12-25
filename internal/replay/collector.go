@@ -25,9 +25,7 @@ type CollectResult struct {
 // CollectSnapshot performs a read-only capture of clock, underlying bars/quotes, and full option chains
 // into outDir in replay format so scans and exit evaluations can be replayed deterministically offline.
 func CollectSnapshot(ctx context.Context, provider autodata.Provider, symbols []string, outDir string, asOf time.Time) (CollectResult, error) {
-	if asOf.IsZero() {
-		asOf = time.Now()
-	}
+	pending := make(map[string]serialChain)
 	if err := os.MkdirAll(filepath.Join(outDir, "underlying"), 0755); err != nil {
 		return CollectResult{}, err
 	}
@@ -56,23 +54,6 @@ func CollectSnapshot(ctx context.Context, provider autodata.Provider, symbols []
 	res := CollectResult{
 		OutDir:  outDir,
 		Symbols: norm,
-	}
-
-	if clock, err := provider.MarketClock(); err == nil && clock != nil {
-		cf := ClockFixture{
-			Timestamp: clock.Timestamp,
-			IsOpen:    clock.IsOpen,
-			NextOpen:  clock.NextOpen,
-			NextClose: clock.NextClose,
-		}
-		if cf.Timestamp.IsZero() {
-			cf.Timestamp = asOf
-		}
-		if err := writeJSON(filepath.Join(outDir, "clock.json"), cf); err != nil {
-			return res, err
-		}
-	} else {
-		res.Gaps = append(res.Gaps, fmt.Sprintf("clock unavailable: %v", err))
 	}
 
 	rp, isReplay := provider.(*ReplayProvider)
@@ -111,9 +92,7 @@ func CollectSnapshot(ctx context.Context, provider autodata.Provider, symbols []
 		if ch.Partial {
 			res.Gaps = append(res.Gaps, fmt.Sprintf("%s option chain partial: %s", sym, ch.PartialReason))
 		}
-		if err := writeJSON(filepath.Join(outDir, "chains", sym+".json"), serializeChain(ch, asOf)); err != nil {
-			return res, err
-		}
+		pending[sym] = serializeChain(ch, asOf)
 		if isReplay {
 			if ef, err := rp.EventCoverage(sym); err == nil && ef != nil {
 				if err := writeJSON(filepath.Join(outDir, "events", sym+".json"), ef); err != nil {
@@ -122,6 +101,37 @@ func CollectSnapshot(ctx context.Context, provider autodata.Provider, symbols []
 			}
 		}
 		res.Captured = append(res.Captured, sym)
+	}
+
+	// Replay uses one clock for every symbol. Sample it after the last fetch
+	// so quotes captured during pagination are not future data on replay.
+	if clock, err := provider.MarketClock(); err == nil && clock != nil {
+		cf := ClockFixture{
+			Timestamp: clock.Timestamp,
+			IsOpen:    clock.IsOpen,
+			NextOpen:  clock.NextOpen,
+			NextClose: clock.NextClose,
+		}
+		if asOf.IsZero() {
+			asOf = cf.Timestamp
+		}
+		cf.Timestamp = asOf
+		if err := writeJSON(filepath.Join(outDir, "clock.json"), cf); err != nil {
+			return res, err
+		}
+	} else {
+		res.Gaps = append(res.Gaps, fmt.Sprintf("clock unavailable: %v", err))
+	}
+
+	if asOf.IsZero() {
+		asOf = time.Now()
+	}
+	for _, sym := range res.Captured {
+		ch := pending[sym]
+		ch.AsOf = asOf.Format(time.RFC3339Nano)
+		if err := writeJSON(filepath.Join(outDir, "chains", sym+".json"), ch); err != nil {
+			return res, err
+		}
 	}
 
 	manifest := Manifest{

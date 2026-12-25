@@ -140,14 +140,6 @@ func BuildAutoPacket(provider Provider, cfg *config.Config, in BuildInput) (Buil
 		return finalizeBuildResult(addReason(result, "UNDERLYING_SNAPSHOT_INCOMPLETE")), nil
 	}
 	result.Readiness.HasQuote = true
-	result.Readiness.HasFreshData = result.Readiness.Clock.DataFreshness == FreshnessFresh
-	switch result.Readiness.Clock.DataFreshness {
-	case FreshnessStale:
-		result.ReasonCodes = append(result.ReasonCodes, "STALE_DATA")
-	case FreshnessIncomplete:
-		result.ReasonCodes = append(result.ReasonCodes, "UNDERLYING_SNAPSHOT_INCOMPLETE")
-	}
-
 	daily, err := provider.DailyCandles(symbol, 60)
 	if err != nil {
 		return result, fmt.Errorf("auto-packet: load daily candles for %s: %w", symbol, err)
@@ -213,6 +205,21 @@ func BuildAutoPacket(provider Provider, cfg *config.Config, in BuildInput) (Buil
 	} else {
 		chain, err = provider.Chain(symbol)
 	}
+	// Apply a single evaluation clock to both legs, the underlying and the packet.
+	// A caller-supplied replay time stays fixed even during a slow fetch.
+	if in.AsOf.IsZero() {
+		result.Readiness.Clock = resolveMarketClock(provider, quoteTS)
+		now = result.Readiness.Clock.Now
+		result.Packet.Timestamp = now.Format(time.RFC3339Nano)
+	}
+	result.Readiness.HasFreshData = result.Readiness.Clock.DataFreshness == FreshnessFresh
+	switch result.Readiness.Clock.DataFreshness {
+	case FreshnessStale:
+		result.ReasonCodes = append(result.ReasonCodes, "STALE_DATA")
+	case FreshnessIncomplete:
+		result.ReasonCodes = append(result.ReasonCodes, "UNDERLYING_SNAPSHOT_INCOMPLETE")
+	}
+
 	if err != nil {
 		result.Fatal = true
 		result.WaitReason = "option chain unavailable"
@@ -245,17 +252,7 @@ func BuildAutoPacket(provider Provider, cfg *config.Config, in BuildInput) (Buil
 		chain.UnderlyingLast = quote.Last
 	}
 
-	// Option snapshots are fetched across paginated requests that can take tens of seconds.
-	// For live scans without a pinned as-of, evaluate quote timestamps against the current
-	// provider clock (after the chain fetch) so freshly fetched quotes are not misclassified
-	// as FUTURE_OPTION_QUOTE. Explicit as-of (replay/backtest) stays pinned.
-	evalAsOf := now
-	if in.AsOf.IsZero() && provider != nil {
-		if clock, cerr := provider.MarketClock(); cerr == nil && clock != nil && clock.Timestamp.After(evalAsOf) {
-			evalAsOf = clock.Timestamp
-		}
-	}
-	evals, candidates, candidateReasons := evaluateAllVerticals(chain, quote.Last, in, cfg, evalAsOf, result.Readiness.Clock.NextCloseTime, provider.Name())
+	evals, candidates, candidateReasons := evaluateAllVerticals(chain, quote.Last, in, cfg, now, result.Readiness.Clock.NextCloseTime, provider.Name())
 	result.Evaluations = evals
 	result.ReasonCodes = append(result.ReasonCodes, candidateReasons...)
 	result.Packet.OptionCandidates = candidates

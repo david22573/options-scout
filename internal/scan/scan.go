@@ -278,10 +278,11 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 	}
 
 	type symResult struct {
-		cov        SymbolCoverage
-		candidates []ScanCandidate
-		shortlist  []ShortlistCandidate
-		dataGaps   []string
+		evaluatedAt time.Time
+		cov         SymbolCoverage
+		candidates  []ScanCandidate
+		shortlist   []ShortlistCandidate
+		dataGaps    []string
 	}
 	results := make([]symResult, len(symbols))
 	sem := make(chan struct{}, concurrency)
@@ -472,10 +473,11 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 			}
 
 			results[i] = symResult{
-				cov:        cov,
-				candidates: cands,
-				shortlist:  shortlist,
-				dataGaps:   gaps,
+				evaluatedAt: built.Readiness.Clock.Now,
+				cov:         cov,
+				candidates:  cands,
+				shortlist:   shortlist,
+				dataGaps:    gaps,
 			}
 		}(idx, sym)
 	}
@@ -521,7 +523,20 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 	report.DataGaps = append(report.DataGaps, "no validated out-of-sample historical option-quote forecast attached: all forecast metrics remain null/UNVERIFIED and decision stays WAIT")
 	report.DataGaps = uniqueStrings(report.DataGaps)
 
-	// Re-check exposure limits AGAIN after sorting and before output.
+	// Include state expiry and ledger events through the last live evaluation.
+	if buildAsOf.IsZero() {
+		for _, r := range results {
+			if r.evaluatedAt.After(asOf) {
+				asOf = r.evaluatedAt
+			}
+		}
+		exposure = risk.ComputeExposure(opts.AccountState, opts.ExposureEvents, asOf)
+		report.Exposure = exposure
+		report.AsOf = asOf.Format(time.RFC3339Nano)
+		if !exposure.StateValid {
+			preRankErr = fmt.Errorf("%s", exposure.ReasonCode)
+		}
+	}
 	if preRankErr != nil {
 		report.WaitReason = fmt.Sprintf("exposure gate blocked trading: %s", preRankErr.Error())
 	}
@@ -588,7 +603,7 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 	report.ResearchOnly = applyTop(allResearch, opts.TopN)
 	report.Rejected = applyTop(allRejected, opts.TopN)
 
-	if opts.Shortlist && exposure.StateValid && len(allShortlist) > 0 {
+	if opts.Shortlist && preRankErr == nil && exposure.StateValid && len(allShortlist) > 0 {
 		filteredShortlist := make([]ShortlistCandidate, 0, len(allShortlist))
 		for _, item := range allShortlist {
 			dir := "CALL"

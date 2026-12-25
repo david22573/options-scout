@@ -100,3 +100,23 @@ func TestExplicitAsOfStillRejectsFutureOptionQuotes(t *testing.T) {
 		t.Fatalf("pinned as-of must still flag FUTURE_OPTION_QUOTE for option quotes stamped after it")
 	}
 }
+
+func TestLivePacketAgesUnderlyingDuringChain(t *testing.T) {
+	p, start := newSkewProvider(t)
+	p.base.quotes["QQQ"].Timestamp = start.Add(-19 * time.Minute)
+	for _, pinned := range []bool{false, true} {
+		in := BuildInput{Symbol: "QQQ", DTEMin: 1, DTEMax: 7}
+		want := start.Add(90 * time.Second)
+		if pinned {
+			in.AsOf = start
+			want = start
+		}
+		b, err := BuildAutoPacket(p, config.Default(), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !b.Readiness.Clock.Now.Equal(want) || b.Packet.Timestamp != want.Format(time.RFC3339) || b.Readiness.HasFreshData != pinned || hasReason(b.ReasonCodes, "STALE_DATA") == pinned {
+			t.Fatalf("pinned=%v packet=%s readiness=%+v", pinned, b.Packet.Timestamp, b.Readiness)
+		}
+	}
+}

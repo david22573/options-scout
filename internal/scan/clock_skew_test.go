@@ -131,3 +131,59 @@ func TestLiveScanWithoutAsOfUsesPostChainClockForShortlist(t *testing.T) {
 		}
 	}
 }
+
+func TestLiveExposureExpiresDuringChain(t *testing.T) {
+	start := time.Date(2026, 7, 6, 10, 30, 0, 0, optionsdata.ExchangeLocation())
+	rp := replay.NewReplayProvider("../../examples/replay/pfe_small_account", start)
+	acct, err := rp.AccountState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	acct.UpdatedAt = start.Add(-24*time.Hour + time.Minute)
+	r, err := Run(context.Background(), Options{Symbols: []string{"PFE"}, Provider: &advancingClockProvider{rp: rp, t0: start}, Cfg: config.SmallAccountProfile(), StrictQuotes: true, Shortlist: true, AccountState: acct, Earnings: fakeEarningsProvider{cov: earnings.Coverage{Known: true}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Exposure.ReasonCode != "ACCOUNT_STATE_STALE" || len(r.Shortlist) != 0 || r.Decision != strategies.DecisionWait {
+		t.Fatalf("exposure=%+v shortlist=%d", r.Exposure, len(r.Shortlist))
+	}
+}
+
+func TestCollectUsesCompletionClockForReplay(t *testing.T) {
+	start := time.Date(2026, 7, 6, 10, 30, 0, 0, optionsdata.ExchangeLocation())
+	for _, pinned := range []bool{false, true} {
+		rp := replay.NewReplayProvider("../../examples/replay/pfe_small_account", start)
+		dir := t.TempDir()
+		var asOf time.Time
+		want := start.Add(2 * time.Minute)
+		if pinned {
+			asOf = start
+			want = start
+		}
+		_, err := replay.CollectSnapshot(context.Background(), &advancingClockProvider{rp: rp, t0: start}, []string{"PFE"}, dir, asOf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		captured := replay.NewReplayProvider(dir, time.Time{})
+		clock, err := captured.MarketClock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := captured.Manifest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !clock.Timestamp.Equal(want) || !m.AsOf.Equal(want) {
+			t.Fatalf("clock=%v manifest=%v want=%v", clock.Timestamp, m.AsOf, want)
+		}
+		if !pinned {
+			ch, err := captured.Chain("PFE")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ch.Contracts[0].QuoteTimestamp.After(clock.Timestamp) {
+				t.Fatal("future quote on replay")
+			}
+		}
+	}
+}

@@ -80,10 +80,16 @@ func scanCmd() *cobra.Command {
 				rp := replay.NewReplayProvider(replayDir, asOf)
 				provider = rp
 				if accountStatePath == "" {
-					accountState, _ = rp.AccountState()
+					accountState, err = rp.AccountState()
+					if err != nil {
+						return fmt.Errorf("replay account state: %w", err)
+					}
 				}
 				if ledgerPath == "" {
-					exposureEvents, _ = rp.ExposureEvents()
+					exposureEvents, err = rp.ExposureEvents()
+					if err != nil {
+						return fmt.Errorf("replay exposure ledger: %w", err)
+					}
 				}
 			} else if live {
 				p, err := autodata.NewProvider(effCfg)

@@ -131,3 +131,19 @@ func TestExposurePendingTransitionCrossDayCancelAndFutureCausalGuards(t *testing
 		t.Fatalf("cross-day pending cancel corrupted day2 risk: %+v", snap2)
 	}
 }
+
+func TestSnapshotWithoutConfirmedLedgerIsUnknown(t *testing.T) {
+	now := time.Date(2026, 7, 6, 16, 0, 0, 0, time.UTC)
+	state := &AccountState{Mode: "account_snapshot", UpdatedAt: now, CapitalUSD: 50}
+	for _, events := range [][]ExposureEvent{nil, {}} {
+		s := ComputeExposure(state, events, now)
+		if s.StateValid || s.ReasonCode != "EXPOSURE_LEDGER_MISSING" {
+			t.Fatal(s)
+		}
+	}
+	state.Mode = "paper_starting_state"
+	state.ExplicitPaper = true
+	if s := ComputeExposure(state, nil, now); !s.StateValid || !s.LedgerComplete || s.LedgerSource != "explicit_paper_start" {
+		t.Fatal("explicit paper baseline should work")
+	}
+}

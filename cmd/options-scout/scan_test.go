@@ -272,3 +272,33 @@ func TestScanRejectsMissingOrStaleAccountState(t *testing.T) {
 		t.Fatalf("stale account state must block: decision=%s exposure=%+v counts=%+v", staleRep.Decision, staleRep.Exposure, staleRep.Counts)
 	}
 }
+
+func TestScanRejectsUnreadableExposureInputs(t *testing.T) {
+	for _, name := range []string{"explicit missing", "corrupt default ledger", "corrupt default account"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			args := []string{"scan", "--replay-dir", dir, "--symbols", "PFE", "--json", "--profile", "small-account", "--shortlist"}
+			ledger := filepath.Join(dir, "exposure_ledger.jsonl")
+			switch name {
+			case "explicit missing":
+				args = append(args, "--ledger", ledger)
+			case "corrupt default ledger":
+				if err := os.WriteFile(ledger, []byte("{\"event_id\":\"filled\"}\n{bad\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				if err := os.WriteFile(filepath.Join(dir, "account_state.json"), []byte("{"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var out bytes.Buffer
+			cmd := newRootCmd()
+			cmd.SetOut(&out)
+			cmd.SetErr(&out)
+			cmd.SetArgs(args)
+			if err := cmd.Execute(); err == nil {
+				t.Fatal("exposure input error ignored")
+			}
+		})
+	}
+}

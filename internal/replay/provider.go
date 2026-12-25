@@ -139,7 +139,11 @@ func (r *ReplayProvider) AccountState() (*risk.AccountState, error) {
 // ExposureEvents loads an optional exposure_ledger.jsonl from the replay directory.
 func (r *ReplayProvider) ExposureEvents() ([]risk.ExposureEvent, error) {
 	path := filepath.Join(r.dir, "exposure_ledger.jsonl")
-	return risk.LoadExposureEvents(path)
+	events, err := risk.LoadExposureEvents(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	return events, err
 }
 
 // Manifest loads an optional manifest.json from the replay directory.

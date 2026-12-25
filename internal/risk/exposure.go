@@ -51,6 +51,8 @@ type ExposureEvent struct {
 
 // ExposureSnapshot summarizes deduplicated active exposure and daily usage as of a given trade date.
 type ExposureSnapshot struct {
+	LedgerSource         string         `json:"ledger_source"`
+	LedgerComplete       bool           `json:"ledger_complete"`
 	StateValid           bool           `json:"state_valid"`
 	StateMode            string         `json:"state_mode,omitempty"`
 	StateAsOfDate        string         `json:"state_as_of_date,omitempty"`
@@ -84,12 +86,9 @@ func LoadAccountState(path string) (*AccountState, error) {
 func LoadExposureEvents(path string) ([]ExposureEvent, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
 		return nil, err
 	}
-	var out []ExposureEvent
+	out := make([]ExposureEvent, 0)
 	lines := strings.Split(string(data), "\n")
 	for i, line := range lines {
 		line = strings.TrimSpace(line)
@@ -117,6 +116,7 @@ func ComputeExposure(state *AccountState, events []ExposureEvent, asOf time.Time
 
 	snap := ExposureSnapshot{
 		TradeDate:       tradeDate,
+		LedgerSource:    "missing",
 		DirectionCounts: make(map[string]int),
 	}
 
@@ -152,7 +152,14 @@ func ComputeExposure(state *AccountState, events []ExposureEvent, asOf time.Time
 		snap.ReasonCode = "ACCOUNT_STATE_STALE"
 		return snap
 	}
-	snap.StateValid = true
+	if len(events) > 0 {
+		snap.LedgerSource = "confirmed_events"
+	} else if state.Mode == "paper_starting_state" && state.ExplicitPaper {
+		snap.LedgerSource = "explicit_paper_start"
+	} else {
+		snap.ReasonCode = "EXPOSURE_LEDGER_MISSING"
+		return snap
+	}
 
 	seenIDs := make(map[string]struct{}, len(events))
 	type posRecord struct {
@@ -244,6 +251,8 @@ func ComputeExposure(state *AccountState, events []ExposureEvent, asOf time.Time
 		}
 	}
 
+	snap.StateValid = true
+	snap.LedgerComplete = true
 	snap.CurrentDayRiskCents = dayRiskCents
 	snap.CurrentOpenRiskCents = openRiskCents
 	snap.CurrentDayRiskUSD = CentsToDollars(dayRiskCents)

@@ -906,14 +906,36 @@ func (p *AlpacaProvider) MarketClock() (*ClockInfo, error) {
 }
 
 func (p *AlpacaProvider) bars(symbol, timeframe string, count int) ([]marketdata.Candle, error) {
-	// Ask for the latest N so premarket bars cannot displace late-session
-	// minutes. Daily history also needs a start before the default current day.
-	end := p.nowFn().In(optionsdata.ExchangeLocation())
-	start := time.Date(end.Year(), end.Month(), end.Day(), 0, 0, 0, 0, end.Location())
+	ny := optionsdata.ExchangeLocation()
+	end := p.nowFn().In(ny)
+	start := time.Date(end.Year(), end.Month(), end.Day(), 0, 0, 0, 0, ny)
+	limit := count
 	if timeframe == "1Day" {
 		start = start.AddDate(0, 0, -(2*count + 7))
+	} else {
+		// Bound intraday acquisition from the regular-session open instead of taking the
+		// newest N rows (after-hours bars could otherwise displace the opening range/VWAP).
+		openDay := end
+		if end.Before(time.Date(end.Year(), end.Month(), end.Day(), 9, 30, 0, 0, ny)) {
+			if prev, ok := previousTradingDate(end); ok {
+				if parsed, err := time.ParseInLocation(time.DateOnly, prev, ny); err == nil {
+					openDay = parsed
+				}
+			}
+		}
+		start = time.Date(openDay.Year(), openDay.Month(), openDay.Day(), 9, 30, 0, 0, ny)
+		if limit < 10000 {
+			limit = 10000 // page-sized bound covering regular + extended hours
+		}
 	}
-	return p.stockBars(context.Background(), symbol, timeframe, start, end, count, p.stockFeed, "desc")
+	effectiveEnd := end
+	if p.shouldClampStockFeed(p.stockFeed) {
+		effectiveEnd = p.clampEnd(end).In(ny)
+		if effectiveEnd.Before(start) {
+			return []marketdata.Candle{}, nil
+		}
+	}
+	return p.stockBars(context.Background(), symbol, timeframe, start, effectiveEnd, limit, p.stockFeed, "desc")
 }
 
 // StockBars fetches historical stock bars pinned to the specified feed (defaulting to the configured stock feed).

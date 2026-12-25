@@ -736,8 +736,11 @@ func TestLiveCandleWindowsReturnLatestBarsInTimeOrder(t *testing.T) {
 			w.Write([]byte(`{"bars":{"SPY":[{"t":"2026-12-23T05:00:00Z"},{"t":"2026-12-22T05:00:00Z"}]}}`))
 			return
 		}
-		if !start.Equal(time.Date(2026, 12, 23, 0, 0, 0, 0, now.Location())) {
-			t.Error("expected exchange day start")
+		if !start.Equal(time.Date(2026, 12, 23, 9, 30, 0, 0, now.Location())) {
+			t.Errorf("expected regular-session open start, got %v", start)
+		}
+		if q.Get("limit") != "10000" {
+			t.Errorf("expected bounded large intraday page limit, got %q", q.Get("limit"))
 		}
 		w.Write([]byte(`{"bars":{"SPY":[{"t":"2026-12-23T20:59:00Z"},{"t":"2026-12-23T14:30:00Z"}]}}`))
 	}))

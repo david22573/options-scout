@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -763,12 +764,23 @@ func (p *AlpacaProvider) MarketClock() (*ClockInfo, error) {
 }
 
 func (p *AlpacaProvider) bars(symbol, timeframe string, count int) ([]marketdata.Candle, error) {
-	return p.StockBars(context.Background(), symbol, timeframe, time.Time{}, time.Time{}, count, p.stockFeed)
+	// Ask for the latest N so premarket bars cannot displace late-session
+	// minutes. Daily history also needs a start before the default current day.
+	end := p.nowFn().In(optionsdata.ExchangeLocation())
+	start := time.Date(end.Year(), end.Month(), end.Day(), 0, 0, 0, 0, end.Location())
+	if timeframe == "1Day" {
+		start = start.AddDate(0, 0, -(2*count + 7))
+	}
+	return p.stockBars(context.Background(), symbol, timeframe, start, end, count, p.stockFeed, "desc")
 }
 
 // StockBars fetches historical stock bars pinned to the specified feed (defaulting to the configured stock feed).
 // When querying SIP with a positive delay buffer, end is clamped via clampEnd to avoid 403s near the 15-minute cutoff.
 func (p *AlpacaProvider) StockBars(ctx context.Context, symbol, timeframe string, start, end time.Time, limit int, feed string) ([]marketdata.Candle, error) {
+	return p.stockBars(ctx, symbol, timeframe, start, end, limit, feed, "asc")
+}
+
+func (p *AlpacaProvider) stockBars(ctx context.Context, symbol, timeframe string, start, end time.Time, limit int, feed, order string) ([]marketdata.Candle, error) {
 	if limit <= 0 {
 		limit = 1
 	}
@@ -778,7 +790,7 @@ func (p *AlpacaProvider) StockBars(ctx context.Context, symbol, timeframe string
 		"symbols":   []string{sym},
 		"timeframe": []string{timeframe},
 		"limit":     []string{strconv.Itoa(limit)},
-		"sort":      []string{"asc"},
+		"sort":      []string{order},
 		"feed":      []string{effectiveFeed},
 	}
 	if !start.IsZero() {
@@ -804,6 +816,9 @@ func (p *AlpacaProvider) StockBars(ctx context.Context, symbol, timeframe string
 			Close:  row.Close,
 			Volume: row.Volume,
 		})
+	}
+	if order == "desc" {
+		slices.Reverse(candles)
 	}
 	return candles, nil
 }

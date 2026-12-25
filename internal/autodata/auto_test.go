@@ -240,3 +240,21 @@ func TestPacketIgnoresFutureBarsAndBenchmark(t *testing.T) {
 		t.Fatal(u)
 	}
 }
+
+func TestAbsentSessionBarsCannotSupplySetup(t *testing.T) {
+	p := goodMockProvider()
+	p.intraday = nil
+	got, err := BuildAutoPacket(p, config.Default(), BuildInput{Symbol: "QQQ", DTEMin: 1, DTEMax: 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, reason := range []string{"VWAP_UNKNOWN", "OPENING_RANGE_UNKNOWN"} {
+		if !hasReason(got.ReasonCodes, reason) {
+			t.Errorf("missing %s in %v", reason, got.ReasonCodes)
+		}
+	}
+	u := got.Packet.Underlying
+	if got.Readiness.RecommendationAllowed || u.AboveVWAP != nil || u.VWAP != 0 || u.OpeningRangeHigh != 0 || u.OpeningRangeLow != 0 || got.Packet.Bias != "UNKNOWN" {
+		t.Fatalf("missing bars produced setup %+v", got.Packet)
+	}
+}

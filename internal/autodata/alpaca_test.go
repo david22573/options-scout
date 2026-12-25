@@ -718,3 +718,35 @@ func TestAlpacaStreamURLsAndBasicCapGuards(t *testing.T) {
 		t.Fatalf("expected upgraded sip/opra to allow > Basic caps, got %v", err)
 	}
 }
+
+func TestLiveCandleWindowsReturnLatestBarsInTimeOrder(t *testing.T) {
+	now := time.Date(2026, 12, 23, 15, 59, 59, 0, optionsdata.ExchangeLocation())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		start, err := time.Parse(time.RFC3339, q.Get("start"))
+		if err != nil || q.Get("sort") != "desc" || q.Get("end") != now.UTC().Format(time.RFC3339) {
+			t.Errorf("unbounded or oldest-first query %v", q)
+		}
+		if q.Get("timeframe") == "1Day" {
+			if !start.Before(now.AddDate(0, 0, -2)) {
+				t.Error("daily window cannot include history")
+			}
+			w.Write([]byte(`{"bars":{"SPY":[{"t":"2026-12-23T05:00:00Z"},{"t":"2026-12-22T05:00:00Z"}]}}`))
+			return
+		}
+		if !start.Equal(time.Date(2026, 12, 23, 0, 0, 0, 0, now.Location())) {
+			t.Error("expected exchange day start")
+		}
+		w.Write([]byte(`{"bars":{"SPY":[{"t":"2026-12-23T20:59:00Z"},{"t":"2026-12-23T14:30:00Z"}]}}`))
+	}))
+	defer srv.Close()
+	p := NewAlpacaProviderWithOptions(config.DataConfig{AlpacaFeed: "iex"}, AlpacaOptions{DataBaseURL: srv.URL, NowFn: func() time.Time { return now }})
+	daily, err := p.DailyCandles("SPY", 2)
+	if err != nil || len(daily) != 2 || !daily[0].Time.Before(daily[1].Time) {
+		t.Fatalf("daily %v %v", daily, err)
+	}
+	intra, err := p.IntradayCandles("SPY", "1m", 390)
+	if err != nil || len(intra) != 2 || !intra[0].Time.Before(intra[1].Time) {
+		t.Fatalf("intraday %v %v", intra, err)
+	}
+}

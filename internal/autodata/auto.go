@@ -200,24 +200,22 @@ func BuildAutoPacket(provider Provider, cfg *config.Config, in BuildInput) (Buil
 		result.Packet.Underlying.AboveVWAP = &above
 		result.Readiness.VWAPAvailable = true
 	} else {
-		above := false
-		result.Packet.Underlying.VWAP = quote.Last
-		result.Packet.Underlying.AboveVWAP = &above
 		result.ReasonCodes = append(result.ReasonCodes, "VWAP_UNKNOWN")
 	}
 
 	openingRange := features.OpeningRange(regularIntraday, 30)
-	if openingRange.High > 0 && openingRange.Low > 0 {
+	if len(regularIntraday) >= 30 && openingRange.High > 0 && openingRange.Low > 0 {
 		result.Packet.Underlying.OpeningRangeHigh = openingRange.High
 		result.Packet.Underlying.OpeningRangeLow = openingRange.Low
-		result.Readiness.OpeningRangeAvailable = len(regularIntraday) >= 30
+		result.Readiness.OpeningRangeAvailable = true
 	} else {
-		result.Packet.Underlying.OpeningRangeHigh = quote.Last
-		result.Packet.Underlying.OpeningRangeLow = quote.Last
 		result.ReasonCodes = append(result.ReasonCodes, "OPENING_RANGE_UNKNOWN")
 	}
 
-	applySetup(&result.Packet)
+	result.Packet.Bias = packet.BiasUnknown
+	if result.Readiness.VWAPAvailable && result.Readiness.OpeningRangeAvailable {
+		applySetup(&result.Packet)
+	}
 	if result.Packet.Bias == packet.BiasUnknown {
 		result.ReasonCodes = append(result.ReasonCodes, "MARKET_CONTEXT_MIXED", "WAIT_FOR_MORNING_CONFIRMATION")
 	}

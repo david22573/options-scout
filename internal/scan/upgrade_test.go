@@ -3,6 +3,7 @@ package scan
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -303,5 +304,61 @@ func TestScanShortlistModeIndicativeOnlyAndStrictlyNonExecutable(t *testing.T) {
 	}
 	if repOPRA.Decision != strategies.DecisionWait || *repOPRA.Executable || *repOPRA.LiveReady || len(repOPRA.Shortlist) != 0 {
 		t.Fatalf("OPRA shortlist run must stay WAIT, non-executable, and empty shortlist: decision=%s len=%d", repOPRA.Decision, len(repOPRA.Shortlist))
+	}
+}
+
+func TestTopJSONCountsAndOmissions(t *testing.T) {
+	rp := replay.NewReplayProvider("../../examples/replay/pfe_small_account", time.Time{})
+	acct, err := rp.AccountState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, indicative := range []bool{false, true} {
+		opts := Options{
+			Symbols: []string{"PFE", "XYZ"}, Provider: symbolAliasProvider{rp: rp, markIndicative: indicative},
+			Cfg: config.SmallAccountProfile(), StrictQuotes: true, Shortlist: true, AccountState: acct,
+			Earnings: fakeEarningsProvider{cov: earnings.Coverage{Known: true}},
+		}
+		full, err := Run(context.Background(), opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if full.Truncation != nil || full.Counts.CandidatesEvaluated != 8 {
+			t.Fatalf("unlimited %+v", full.Counts)
+		}
+		for _, limit := range []int{1, 8} {
+			opts.TopN = limit
+			got, err := Run(context.Background(), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := json.Marshal(got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var r ScanReport
+			if err := json.Unmarshal(data, &r); err != nil {
+				t.Fatal(err)
+			}
+			if r.Counts != full.Counts || r.Counts.CandidatesEvaluated != r.Counts.Qualified+r.Counts.ResearchOnly+r.Counts.Rejected {
+				t.Fatalf("counts changed %+v", r.Counts)
+			}
+			if limit == 8 {
+				if r.Truncation != nil || strings.Contains(string(data), `"truncation"`) {
+					t.Fatal("spurious truncation")
+				}
+				continue
+			}
+			if r.Truncation == nil || r.Truncation.Top != 1 || len(r.Rejected) != 1 || len(r.ResearchOnly)+len(r.Shortlist) != 1 {
+				t.Fatalf("bad limit %+v", r.Truncation)
+			}
+			want := map[string]int{"rejected": 5, "research_only": 1}
+			if indicative {
+				want = map[string]int{"rejected": 7, "shortlist": 1}
+			}
+			if !maps.Equal(r.Truncation.Omitted, want) || !strings.Contains(RenderMarkdown(r), "--top 1") {
+				t.Fatalf("bad disclosure %+v", r.Truncation)
+			}
+		}
 	}
 }

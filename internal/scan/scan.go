@@ -171,6 +171,12 @@ type ShortlistCandidate struct {
 	shortStrikeMilli          int64
 }
 
+// Truncation records rows omitted by --top. Shortlist entries overlap rejected.
+type Truncation struct {
+	Top     int            `json:"top"`
+	Omitted map[string]int `json:"omitted"`
+}
+
 // ScanReport is the deterministic, read-only output of options-scout scan.
 type ScanReport struct {
 	AsOf                       string                `json:"as_of"`
@@ -190,6 +196,7 @@ type ScanReport struct {
 	Stage2VerificationRequired bool                  `json:"stage2_verification_required,omitempty"`
 	Shortlist                  []ShortlistCandidate  `json:"shortlist,omitempty"`
 	Coverage                   CoverageSummary       `json:"coverage"`
+	Truncation                 *Truncation           `json:"truncation,omitempty"`
 	Counts                     ScanCounts            `json:"counts"`
 	Exposure                   risk.ExposureSnapshot `json:"exposure_summary"`
 	Qualified                  []ScanCandidate       `json:"qualified"`
@@ -620,7 +627,8 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 		Rejected:            len(allRejected),
 	}
 
-	// Apply --top strictly LAST, preserving full Counts!
+	// Count the shortlist separately because it overlaps the rejected bucket.
+	shortlistTotal := 0
 	report.Qualified = applyTop(allQualified, opts.TopN)
 	report.ResearchOnly = applyTop(allResearch, opts.TopN)
 	report.Rejected = applyTop(allRejected, opts.TopN)
@@ -638,6 +646,7 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 			filteredShortlist = append(filteredShortlist, item)
 		}
 		sortShortlistCandidates(filteredShortlist)
+		shortlistTotal = len(filteredShortlist)
 		if opts.TopN > 0 && len(filteredShortlist) > opts.TopN {
 			filteredShortlist = filteredShortlist[:opts.TopN]
 		}
@@ -647,6 +656,23 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 			filteredShortlist[i].LiveReady = false
 		}
 		report.Shortlist = filteredShortlist
+	}
+
+	if opts.TopN > 0 {
+		omitted := map[string]int{}
+		for name, count := range map[string]int{
+			"qualified":     report.Counts.Qualified - len(report.Qualified),
+			"research_only": report.Counts.ResearchOnly - len(report.ResearchOnly),
+			"rejected":      report.Counts.Rejected - len(report.Rejected),
+			"shortlist":     shortlistTotal - len(report.Shortlist),
+		} {
+			if count > 0 {
+				omitted[name] = count
+			}
+		}
+		if len(omitted) > 0 {
+			report.Truncation = &Truncation{Top: opts.TopN, Omitted: omitted}
+		}
 	}
 
 	// Never promote a trade to qualified without validated out-of-sample forecast evidence.
@@ -943,6 +969,15 @@ func RenderMarkdown(r ScanReport) string {
 		r.Coverage.SymbolsComplete, r.Coverage.SymbolsRequested, r.Coverage.Complete))
 	sb.WriteString(fmt.Sprintf("- **Counts:** evaluated=%d | qualified=%d | research_only=%d | rejected=%d\n",
 		r.Counts.CandidatesEvaluated, r.Counts.Qualified, r.Counts.ResearchOnly, r.Counts.Rejected))
+	if r.Truncation != nil {
+		sb.WriteString(fmt.Sprintf("- `--top %d` limits each list. Counts include all evaluated candidates. Omitted rows", r.Truncation.Top))
+		for _, name := range []string{"qualified", "research_only", "rejected", "shortlist"} {
+			if n := r.Truncation.Omitted[name]; n > 0 {
+				fmt.Fprintf(&sb, " %s=%d", name, n)
+			}
+		}
+		sb.WriteString("\n")
+	}
 	sb.WriteString(fmt.Sprintf("- **Exposure:** valid=%t mode=`%s` day=$%.2f open=$%.2f positions=%d\n\n",
 		r.Exposure.StateValid, r.Exposure.StateMode, r.Exposure.CurrentDayRiskUSD, r.Exposure.CurrentOpenRiskUSD, r.Exposure.CurrentOpenPositions))
 

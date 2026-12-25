@@ -67,7 +67,7 @@ func resolveMarketClock(provider Provider, quote *time.Time, injectedNow ...time
 	if provider != nil {
 		if clock, err := provider.MarketClock(); err == nil && clock != nil {
 			info = clock
-			usedAPI = true
+			usedAPI = !clock.Timestamp.IsZero()
 			if !clock.Timestamp.IsZero() && (len(injectedNow) == 0 || injectedNow[0].IsZero()) {
 				now = clock.Timestamp
 			}

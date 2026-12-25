@@ -187,3 +187,84 @@ func TestCollectUsesCompletionClockForReplay(t *testing.T) {
 		}
 	}
 }
+
+// The standard live fixture has fresh quotes even as the market closes.
+type closingScanProvider struct{ *advancingClockProvider }
+
+func (p closingScanProvider) MarketClock() (*autodata.ClockInfo, error) {
+	c, err := p.advancingClockProvider.MarketClock()
+	if err == nil && p.chained.Load() {
+		c.IsOpen = false
+		c.NextClose = c.NextClose.AddDate(0, 0, 1)
+	}
+	return c, err
+}
+
+func TestScanCrossingCloseRejectsIndicativeShortlist(t *testing.T) {
+	start := time.Date(2026, 7, 6, 15, 58, 0, 0, optionsdata.ExchangeLocation())
+	rp := replay.NewReplayProvider("../../examples/replay/pfe_small_account", start)
+	acct, err := rp.AccountState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := closingScanProvider{&advancingClockProvider{rp: rp, t0: start}}
+	r, err := Run(context.Background(), Options{
+		Symbols: []string{"PFE"}, Provider: p, Cfg: config.SmallAccountProfile(), StrictQuotes: true,
+		Shortlist: true, AccountState: acct, Earnings: fakeEarningsProvider{cov: earnings.Coverage{Known: true}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cov := r.Coverage.PerSymbolStatus[0]
+	if cov.Session != "AFTER_HOURS" || !hasStr(cov.ReasonCodes, "WAIT_FOR_MARKET_OPEN") || len(r.Shortlist) != 0 || len(r.Rejected) == 0 || r.Decision != strategies.DecisionWait {
+		t.Fatalf("coverage=%+v shortlist=%v", cov, r.Shortlist)
+	}
+	for _, c := range r.Rejected {
+		if !hasStr(c.ReasonCodes, "WAIT_FOR_MARKET_OPEN") {
+			t.Fatal(c.ReasonCodes)
+		}
+	}
+}
+
+type staggeredProvider struct {
+	symbolAliasProvider
+	chains atomic.Int32
+}
+
+func (p *staggeredProvider) Chain(symbol string) (*optionsdata.Chain, error) {
+	ch, err := p.symbolAliasProvider.Chain(symbol)
+	p.chains.Add(1)
+	return ch, err
+}
+
+func (p *staggeredProvider) MarketClock() (*autodata.ClockInfo, error) {
+	c, err := p.rp.MarketClock()
+	if err == nil && p.chains.Load() == 2 {
+		c.Timestamp = c.Timestamp.Add(time.Minute)
+		c.IsOpen = false
+	}
+	return c, err
+}
+
+func TestLaterSymbolCloseBlocksEarlierShortlist(t *testing.T) {
+	rp := replay.NewReplayProvider("../../examples/replay/pfe_small_account", time.Time{})
+	acct, err := rp.AccountState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &staggeredProvider{symbolAliasProvider: symbolAliasProvider{rp: rp, markIndicative: true}}
+	r, err := Run(context.Background(), Options{
+		Symbols: []string{"PFE", "ZZZ"}, Provider: p, Cfg: config.SmallAccountProfile(), StrictQuotes: true, Concurrency: 1,
+		Shortlist: true, AccountState: acct, Earnings: fakeEarningsProvider{cov: earnings.Coverage{Known: true}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := r.Coverage.PerSymbolStatus[0]
+	if first.Session != "REGULAR" {
+		first = r.Coverage.PerSymbolStatus[1]
+	}
+	if first.Session != "REGULAR" || len(r.Shortlist) != 0 || !hasStr(first.ReasonCodes, "WAIT_FOR_MARKET_OPEN") {
+		t.Fatalf("first=%+v shortlist=%+v", first, r.Shortlist)
+	}
+}

@@ -429,9 +429,12 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 				return
 			}
 
-			// Reuse shared session policy gate.
-			policyCheck := autodata.EvaluateSessionPolicy(autodata.BuildWaitRecommendation(built, "", ""), built, false)
-			sessionBlockedReasons := extractSessionBlockReasons(built, policyCheck.ReasonCodes)
+			// Use the same readiness blockers in symbol diagnostics and per-pair
+			// decisions. Scan never opts into premarket planning.
+			sessionBlockedReasons := built.Readiness.Reasons
+			if built.Readiness.Clock.Session == autodata.SessionPremarket {
+				sessionBlockedReasons = append(sessionBlockedReasons, "WAIT_FOR_MARKET_OPEN")
+			}
 
 			packetSHA := ""
 			if encoded, merr := json.MarshalIndent(built.Packet, "", "  "); merr == nil {
@@ -453,7 +456,7 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 				EarningsSoon:         in.EarningsSoon,
 				EarningsExempt:       isExempt,
 				EarningsExemptReason: exemptReason,
-				ReasonCodes:          built.ReasonCodes,
+				ReasonCodes:          uniqueStrings(append(built.ReasonCodes, sessionBlockedReasons...)),
 			}
 			if built.ChainPartial {
 				gaps = append(gaps, fmt.Sprintf("%s: partial option chain (%s)", symbol, built.ChainPartialReason))
@@ -483,6 +486,17 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 	}
 	wg.Wait()
 
+	// A later symbol can report a close while earlier symbols are waiting
+	// for the scan to finish. Keep their original session for diagnostics.
+	var finalSession string
+	if buildAsOf.IsZero() {
+		for _, r := range results {
+			if r.evaluatedAt.After(asOf) || (r.evaluatedAt.Equal(asOf) && r.cov.Session != string(autodata.SessionRegular)) {
+				asOf, finalSession = r.evaluatedAt, r.cov.Session
+			}
+		}
+	}
+
 	// Sort per-symbol coverage deterministically.
 	sort.Slice(results, func(i, j int) bool {
 		return results[i].cov.Symbol < results[j].cov.Symbol
@@ -491,6 +505,19 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 	var allResearch, allRejected, allQualified []ScanCandidate
 	var allShortlist []ShortlistCandidate
 	for _, r := range results {
+		if r.cov.Session == string(autodata.SessionRegular) && finalSession != "" && finalSession != string(autodata.SessionRegular) {
+			code := "WAIT_FOR_MARKET_OPEN"
+			if finalSession == string(autodata.SessionUnknown) {
+				code = "MARKET_CLOCK_UNAVAILABLE"
+			}
+			r.shortlist = nil
+			r.cov.ReasonCodes = uniqueStrings(append(r.cov.ReasonCodes, code))
+			for i := range r.candidates {
+				c := &r.candidates[i]
+				c.Bucket = "REJECTED"
+				c.ReasonCodes = uniqueStrings(append(c.ReasonCodes, code))
+			}
+		}
 		report.Coverage.SymbolsRequested++
 		if r.cov.Complete {
 			report.Coverage.SymbolsComplete++
@@ -523,13 +550,8 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 	report.DataGaps = append(report.DataGaps, "no validated out-of-sample historical option-quote forecast attached: all forecast metrics remain null/UNVERIFIED and decision stays WAIT")
 	report.DataGaps = uniqueStrings(report.DataGaps)
 
-	// Include state expiry and ledger events through the last live evaluation.
+	// Recheck the pre-ranking exposure gate through the final evaluation.
 	if buildAsOf.IsZero() {
-		for _, r := range results {
-			if r.evaluatedAt.After(asOf) {
-				asOf = r.evaluatedAt
-			}
-		}
 		exposure = risk.ComputeExposure(opts.AccountState, opts.ExposureEvents, asOf)
 		report.Exposure = exposure
 		report.AsOf = asOf.Format(time.RFC3339Nano)
@@ -641,27 +663,6 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 	}
 
 	return report, nil
-}
-
-func extractSessionBlockReasons(built autodata.BuildResult, policyReasons []string) []string {
-	var out []string
-	switch built.Readiness.Clock.Session {
-	case autodata.SessionClosed, autodata.SessionAfterHours, autodata.SessionPremarket:
-		out = append(out, "WAIT_FOR_MARKET_OPEN")
-	}
-	if built.Readiness.Clock.DataFreshness == autodata.FreshnessStale {
-		out = append(out, "STALE_DATA")
-	}
-	if built.Readiness.Clock.DataFreshness == autodata.FreshnessIncomplete {
-		out = append(out, "UNDERLYING_SNAPSHOT_INCOMPLETE")
-	}
-	if !built.Readiness.OpeningRangeAvailable {
-		out = append(out, "OPENING_RANGE_UNAVAILABLE")
-	}
-	if !built.Readiness.VWAPAvailable {
-		out = append(out, "VWAP_UNAVAILABLE")
-	}
-	return uniqueStrings(out)
 }
 
 func toScanCandidate(ev autodata.CandidateEvaluation, sessionBlocks []string, chainPartial bool, exposure risk.ExposureSnapshot, limitCheck risk.DailyLimitCheck) ScanCandidate {

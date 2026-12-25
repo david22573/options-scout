@@ -166,8 +166,21 @@ func BuildAutoPacket(provider Provider, cfg *config.Config, in BuildInput) (Buil
 	// Apply a single evaluation clock to both legs, the underlying and the packet.
 	// A caller-supplied replay time stays fixed even during a slow fetch.
 	if in.AsOf.IsZero() {
-		result.Readiness.Clock = resolveMarketClock(provider, quoteTS)
-		now = result.Readiness.Clock.Now
+		before := result.Readiness.Clock
+		after := resolveMarketClock(provider, quoteTS)
+		if !after.UsedProviderClock || (before.UsedProviderClock && after.Now.Before(before.Now)) {
+			// A local fallback cannot confirm that a previously open session
+			// is still trading (especially on an unscheduled close).
+			after.Session = SessionUnknown
+			after.IsMarketOpen = false
+			after.NextOpenTime, after.NextCloseTime = nil, nil
+			result.Readiness.Clock = after
+			result.Fatal = true
+			result.WaitReason = "market clock unavailable or regressed during chain fetch"
+			return finalizeBuildResult(addReason(result, "MARKET_CLOCK_UNAVAILABLE")), nil
+		}
+		result.Readiness.Clock = after
+		now = after.Now
 		result.Packet.Timestamp = now.Format(time.RFC3339Nano)
 	}
 	result.Readiness.HasFreshData = result.Readiness.Clock.DataFreshness == FreshnessFresh
@@ -292,6 +305,8 @@ func BuildWaitRecommendation(br BuildResult, packetPath, packetSHA string) packe
 // Shared by auto-recommend and the scan command.
 func EvaluateSessionPolicy(rec packet.RecommendationResult, built BuildResult, premarketPlan bool) packet.RecommendationResult {
 	switch built.Readiness.Clock.Session {
+	case SessionUnknown:
+		return waitPolicyResult(rec, built, "market session unconfirmed", "MARKET_CLOCK_UNAVAILABLE")
 	case SessionClosed, SessionAfterHours:
 		return waitPolicyResult(rec, built, "market is not in the regular session", "WAIT_FOR_MARKET_OPEN")
 	case SessionPremarket:
@@ -1033,6 +1048,8 @@ func hasReason(codes []string, target string) bool {
 func readinessReasons(result BuildResult) []string {
 	var reasons []string
 	switch result.Readiness.Clock.Session {
+	case SessionUnknown:
+		reasons = append(reasons, "MARKET_CLOCK_UNAVAILABLE")
 	case SessionClosed, SessionAfterHours:
 		reasons = append(reasons, "WAIT_FOR_MARKET_OPEN")
 	case SessionPremarket:

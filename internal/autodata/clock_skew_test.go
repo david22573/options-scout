@@ -140,3 +140,54 @@ func TestBenchmarkUsesEvaluationClock(t *testing.T) {
 		}
 	}
 }
+
+type closingProvider struct {
+	*skewProvider
+	post *ClockInfo
+}
+
+func (p closingProvider) MarketClock() (*ClockInfo, error) {
+	if p.chained {
+		return p.post, nil
+	}
+	return &ClockInfo{Timestamp: p.t0, IsOpen: true, NextClose: optionsdata.SessionCloseTime(p.t0)}, nil
+}
+
+func TestPostChainCloseAndClockLoss(t *testing.T) {
+	ny := optionsdata.ExchangeLocation()
+	for _, closeAt := range []time.Time{time.Date(2026, 12, 24, 13, 0, 0, 0, ny), time.Date(2026, 7, 6, 16, 0, 0, 0, ny)} {
+		start := closeAt.Add(-time.Minute)
+		nextClose := time.Date(2026, 12, 28, 16, 0, 0, 0, ny)
+		if closeAt.Month() == time.July {
+			nextClose = closeAt.AddDate(0, 0, 1)
+		}
+		for _, tc := range []struct {
+			post    *ClockInfo
+			session MarketSession
+			reason  string
+		}{
+			{&ClockInfo{Timestamp: closeAt, NextClose: nextClose}, SessionAfterHours, "WAIT_FOR_MARKET_OPEN"},
+			{nil, SessionUnknown, "MARKET_CLOCK_UNAVAILABLE"},
+			{&ClockInfo{IsOpen: true}, SessionUnknown, "MARKET_CLOCK_UNAVAILABLE"},
+			{&ClockInfo{Timestamp: start.Add(-time.Minute), IsOpen: true}, SessionUnknown, "MARKET_CLOCK_UNAVAILABLE"},
+		} {
+			base := goodMockProvider()
+			base.quotes["QQQ"].Timestamp = start
+			for i := range base.chain.Contracts {
+				base.chain.Contracts[i].Expiration = closeAt
+			}
+			p := closingProvider{&skewProvider{base: base, t0: start}, tc.post}
+			b, err := BuildAutoPacket(p, config.Default(), BuildInput{Symbol: "QQQ", DTEMax: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			policy := EvaluateSessionPolicy(BuildWaitRecommendation(b, "", ""), b, false)
+			if b.Readiness.Clock.Session != tc.session || b.Readiness.RecommendationAllowed || !hasReason(policy.ReasonCodes, tc.reason) {
+				t.Fatalf("expected %s at %v, got %+v %v", tc.reason, closeAt, b.Readiness, policy.ReasonCodes)
+			}
+			if tc.session == SessionAfterHours && (b.Readiness.Clock.NextCloseTime == nil || !b.Readiness.Clock.NextCloseTime.Equal(nextClose) || !hasReason(b.ReasonCodes, "NO_EXPIRATION_IN_DTE_RANGE")) {
+				t.Fatalf("wrong close or 0DTE result %+v %v", b.Readiness, b.ReasonCodes)
+			}
+		}
+	}
+}

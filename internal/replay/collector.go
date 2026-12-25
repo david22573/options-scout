@@ -154,6 +154,10 @@ type serialChain struct {
 	UnderlyingLast float64          `json:"underlying_last"`
 	AsOf           string           `json:"as_of"`
 	Feed           string           `json:"feed,omitempty"`
+	RequestedFeed  string           `json:"requested_feed,omitempty"`
+	ReturnedFeed   string           `json:"returned_feed,omitempty"`
+	FeedProvenance string           `json:"feed_provenance,omitempty"`
+	Entitlement    string           `json:"entitlement_status,omitempty"`
 	Partial        bool             `json:"partial,omitempty"`
 	PartialReason  string           `json:"partial_reason,omitempty"`
 	CoverageStatus string           `json:"coverage_status,omitempty"`
@@ -162,39 +166,47 @@ type serialChain struct {
 }
 
 type serialContract struct {
-	ContractID        string  `json:"contract_id,omitempty"`
-	Expiration        string  `json:"expiration"`
-	Strike            float64 `json:"strike"`
-	OptionType        string  `json:"option_type"`
-	Bid               float64 `json:"bid"`
-	Ask               float64 `json:"ask"`
-	BidSize           int     `json:"bid_size,omitempty"`
-	AskSize           int     `json:"ask_size,omitempty"`
-	QuoteTimestamp    string  `json:"quote_timestamp,omitempty"`
-	QuoteFeed         string  `json:"quote_feed,omitempty"`
-	Indicative        bool    `json:"indicative,omitempty"`
-	LastTradeSize     int     `json:"last_trade_size,omitempty"`
-	Volume            int     `json:"volume"`
-	VolumeDate        string  `json:"volume_date,omitempty"`
-	VolumeKnown       *bool   `json:"volume_known,omitempty"`
-	OpenInterest      int     `json:"open_interest"`
-	OpenInterestDate  string  `json:"open_interest_date,omitempty"`
-	OpenInterestKnown *bool   `json:"open_interest_known,omitempty"`
-	IV                float64 `json:"iv,omitempty"`
-	Delta             float64 `json:"delta,omitempty"`
-	Theta             float64 `json:"theta,omitempty"`
-	Multiplier        int     `json:"multiplier,omitempty"`
-	DeliverableShares int     `json:"deliverable_shares,omitempty"`
-	DeliverableType   string  `json:"deliverable_type,omitempty"`
-	Adjusted          *bool   `json:"adjusted,omitempty"`
+	ContractID          string                    `json:"contract_id,omitempty"`
+	Expiration          string                    `json:"expiration"`
+	Strike              float64                   `json:"strike"`
+	OptionType          string                    `json:"option_type"`
+	Bid                 float64                   `json:"bid"`
+	Ask                 float64                   `json:"ask"`
+	BidSize             int                       `json:"bid_size,omitempty"`
+	AskSize             int                       `json:"ask_size,omitempty"`
+	QuoteTimestamp      string                    `json:"quote_timestamp,omitempty"`
+	QuoteFeed           string                    `json:"quote_feed,omitempty"`
+	RequestedFeed       string                    `json:"requested_feed,omitempty"`
+	QuoteFeedProvenance string                    `json:"quote_feed_provenance,omitempty"`
+	Indicative          bool                      `json:"indicative,omitempty"`
+	LastTradeSize       int                       `json:"last_trade_size,omitempty"`
+	Volume              int                       `json:"volume"`
+	VolumeDate          string                    `json:"volume_date,omitempty"`
+	VolumeKnown         *bool                     `json:"volume_known,omitempty"`
+	OpenInterest        int                       `json:"open_interest"`
+	OpenInterestDate    string                    `json:"open_interest_date,omitempty"`
+	OpenInterestKnown   *bool                     `json:"open_interest_known,omitempty"`
+	IV                  float64                   `json:"iv,omitempty"`
+	Delta               float64                   `json:"delta,omitempty"`
+	Theta               float64                   `json:"theta,omitempty"`
+	Multiplier          int                       `json:"multiplier,omitempty"`
+	DeliverableShares   int                       `json:"deliverable_shares,omitempty"`
+	DeliverableType     string                    `json:"deliverable_type,omitempty"`
+	DeliverableKnown    bool                      `json:"deliverable_known,omitempty"`
+	DeliverableDetails  []optionsdata.Deliverable `json:"deliverable_details,omitempty"`
+	Adjusted            *bool                     `json:"adjusted,omitempty"`
 }
 
 func serializeChain(ch *optionsdata.Chain, asOf time.Time) serialChain {
 	sc := serialChain{
 		Symbol:         ch.Symbol,
 		UnderlyingLast: ch.UnderlyingLast,
-		AsOf:           asOf.Format(time.RFC3339),
+		AsOf:           asOf.Format(time.RFC3339Nano),
 		Feed:           ch.Feed,
+		RequestedFeed:  ch.RequestedFeed,
+		ReturnedFeed:   ch.ReturnedFeed,
+		FeedProvenance: ch.FeedProvenance,
+		Entitlement:    ch.Entitlement,
 		Partial:        ch.Partial,
 		PartialReason:  ch.PartialReason,
 		CoverageStatus: ch.CoverageStatus,
@@ -205,33 +217,37 @@ func serializeChain(ch *optionsdata.Chain, asOf time.Time) serialChain {
 		vk := c.VolumeKnown
 		ok := c.OpenInterestKnown
 		row := serialContract{
-			ContractID:        c.EffectiveID(),
-			Expiration:        c.Expiration.Format("2006-01-02"),
-			Strike:            c.Strike,
-			OptionType:        c.OptionType,
-			Bid:               c.Bid,
-			Ask:               c.Ask,
-			BidSize:           c.BidSize,
-			AskSize:           c.AskSize,
-			QuoteFeed:         c.QuoteFeed,
-			Indicative:        c.Indicative,
-			LastTradeSize:     c.LastTradeSize,
-			Volume:            c.Volume,
-			VolumeDate:        c.VolumeDate,
-			VolumeKnown:       &vk,
-			OpenInterest:      c.OpenInterest,
-			OpenInterestDate:  c.OpenInterestDate,
-			OpenInterestKnown: &ok,
-			IV:                c.IV,
-			Delta:             c.Delta,
-			Theta:             c.Theta,
-			Multiplier:        c.Multiplier,
-			DeliverableShares: c.DeliverableShares,
-			DeliverableType:   c.DeliverableType,
-			Adjusted:          c.Adjusted,
+			ContractID:          c.EffectiveID(),
+			Expiration:          c.Expiration.Format("2006-01-02"),
+			Strike:              c.Strike,
+			OptionType:          c.OptionType,
+			Bid:                 c.Bid,
+			Ask:                 c.Ask,
+			BidSize:             c.BidSize,
+			AskSize:             c.AskSize,
+			QuoteFeed:           c.QuoteFeed,
+			RequestedFeed:       c.RequestedFeed,
+			QuoteFeedProvenance: c.QuoteFeedProvenance,
+			Indicative:          c.Indicative,
+			LastTradeSize:       c.LastTradeSize,
+			Volume:              c.Volume,
+			VolumeDate:          c.VolumeDate,
+			VolumeKnown:         &vk,
+			OpenInterest:        c.OpenInterest,
+			OpenInterestDate:    c.OpenInterestDate,
+			OpenInterestKnown:   &ok,
+			IV:                  c.IV,
+			Delta:               c.Delta,
+			Theta:               c.Theta,
+			Multiplier:          c.Multiplier,
+			DeliverableShares:   c.DeliverableShares,
+			DeliverableType:     c.DeliverableType,
+			DeliverableKnown:    c.DeliverableKnown,
+			DeliverableDetails:  c.DeliverableDetails,
+			Adjusted:            c.Adjusted,
 		}
 		if !c.QuoteTimestamp.IsZero() {
-			row.QuoteTimestamp = c.QuoteTimestamp.Format(time.RFC3339)
+			row.QuoteTimestamp = c.QuoteTimestamp.Format(time.RFC3339Nano)
 		}
 		sc.Contracts = append(sc.Contracts, row)
 	}

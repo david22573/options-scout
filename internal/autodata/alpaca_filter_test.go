@@ -175,3 +175,41 @@ func TestBuildAutoPacketUsesChainFilterProvider(t *testing.T) {
 		t.Fatalf("unexpected filter passed to ChainFiltered: %+v", fp.gotFilter)
 	}
 }
+
+func TestMetadataCoversSnapshotExpirationsAndRequestsDeliverables(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		switch r.URL.Path {
+		case "/v1beta1/options/snapshots/PFE":
+			w.Write([]byte(`{"snapshots":{"PFE261231C00025000":{"latestQuote":{"bp":0.20,"ap":0.21,"bs":0,"as":2},"dailyBar":{"t":"2026-12-24T05:00:00Z","v":157}},"PFE270115P00025000":{"latestTrade":{"s":900}}}}`))
+		case "/v2/options/contracts":
+			if q.Get("expiration_date_gte") != "2026-12-31" || q.Get("expiration_date_lte") != "2027-01-15" || q.Get("show_deliverables") != "true" {
+				t.Errorf("wrong metadata query %v", q)
+			}
+			if q.Get("page_token") == "" {
+				w.Write([]byte(`{"option_contracts":[{"symbol":"PFE261231C00025000","size":"100","multiplier":"100","open_interest":"134","open_interest_date":"2026-12-23","deliverables":[{"type":"equity","symbol":"PFE","amount":"100","allocation_percentage":"100"}]}],"next_page_token":"second"}`))
+			} else {
+				w.Write([]byte(`{"option_contracts":[{"symbol":"PFE270115P00025000","open_interest":null,"open_interest_date":null}]}`))
+			}
+		default:
+			t.Errorf("unexpected fallback %q", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	p := NewAlpacaProviderWithOptions(config.DataConfig{OptionsFeed: "indicative"}, AlpacaOptions{DataBaseURL: srv.URL, TradingBaseURL: srv.URL})
+	ch, err := p.Chain("PFE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ch.Contracts) != 2 {
+		t.Fatal(len(ch.Contracts))
+	}
+	a, b := ch.Contracts[0], ch.Contracts[1]
+	if !a.DeliverableKnown || a.DeliverableType != "standard" || !a.OpenInterestKnown || a.OpenInterest != 134 || a.OpenInterestDate != "2026-12-23" || a.Volume != 157 || a.VolumeDate != "2026-12-24" || a.BidSize != 0 || a.AskSize != 2 {
+		t.Fatalf("bad mapping %+v", a)
+	}
+	if b.VolumeKnown || b.OpenInterestKnown || b.DeliverableType != "unknown" {
+		t.Fatalf("invented metadata %+v", b)
+	}
+}

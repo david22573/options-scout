@@ -212,6 +212,15 @@ func TestQuoteQualityGatesRejectStaleSkewedIndicativeAndMissingFields(t *testing
 		wantReason string
 	}{
 		{"future quote", func(l, s *optionsdata.Contract) { s.QuoteTimestamp = now.Add(time.Nanosecond) }, "FUTURE_OPTION_QUOTE"},
+		{"prior daily bar", func(l, s *optionsdata.Contract) { s.VolumeDate = "2026-07-02" }, "INVALID_LIQUIDITY_DATE"},
+		{"unknown metadata", func(l, s *optionsdata.Contract) {
+			s.DeliverableType = "unknown"
+			s.Multiplier = 0
+			s.DeliverableShares = 0
+		}, "UNKNOWN_DELIVERABLE"},
+		{"thin volume", func(l, s *optionsdata.Contract) { s.Volume = 9 }, "LOW_OPTION_LIQUIDITY"},
+		{"thin OI", func(l, s *optionsdata.Contract) { s.OpenInterest = 99 }, "LOW_OPTION_LIQUIDITY"},
+		{"no exit credit", func(l, s *optionsdata.Contract) { l.Bid = 0.11; l.Ask = 0.12 }, "UNCLOSEABLE_EXIT_QUOTE"},
 		{"future OI", func(l, s *optionsdata.Contract) { s.OpenInterestDate = "2026-07-07" }, "INVALID_LIQUIDITY_DATE"},
 		{"partial feed", func(l, s *optionsdata.Contract) {
 			l.QuoteFeedProvenance = "RETURNED"

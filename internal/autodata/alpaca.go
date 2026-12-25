@@ -602,6 +602,25 @@ func (p *AlpacaProvider) fetchContractMetadata(ctx context.Context, symbol strin
 	if p.tradingBaseURL == "" {
 		return out, true, "NO_TRADING_BASE_URL"
 	}
+	// The default list window can omit every expiration in the chain. Bound
+	// the bulk request to the observed OCC range, even for unfiltered calls.
+	var first, last string
+	for _, id := range needed {
+		exp, _, _, err := parseOptionSymbol(id)
+		if err != nil {
+			continue
+		}
+		date := exp.Format(time.DateOnly)
+		if first == "" || date < first {
+			first = date
+		}
+		if date > last {
+			last = date
+		}
+	}
+	if first == "" {
+		return out, true, "NO_VALID_EXPIRATIONS"
+	}
 	partial := false
 	reason := ""
 	seenTokens := make(map[string]struct{})
@@ -609,9 +628,12 @@ func (p *AlpacaProvider) fetchContractMetadata(ctx context.Context, symbol strin
 	pages := 0
 	for {
 		q := url.Values{
-			"underlying_symbols": []string{symbol},
-			"status":             []string{"active"},
-			"limit":              []string{"1000"},
+			"underlying_symbols":  []string{symbol},
+			"expiration_date_gte": {first},
+			"expiration_date_lte": {last},
+			"show_deliverables":   {"true"},
+			"status":              []string{"active"},
+			"limit":               []string{"1000"},
 		}
 		if pageToken != "" {
 			q.Set("page_token", pageToken)

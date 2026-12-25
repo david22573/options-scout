@@ -120,3 +120,23 @@ func TestLivePacketAgesUnderlyingDuringChain(t *testing.T) {
 		}
 	}
 }
+
+func TestBenchmarkUsesEvaluationClock(t *testing.T) {
+	for _, tc := range []struct {
+		offset time.Duration
+		want   string
+	}{
+		{time.Second, "UP"}, {91 * time.Second, "UNKNOWN"}, {-19 * time.Minute, "UNKNOWN"},
+	} {
+		p, start := newSkewProvider(t)
+		p.base.quotes["SPY"].Timestamp = start.Add(tc.offset)
+		p.base.daily["SPY"] = []marketdata.Candle{{Time: start.AddDate(0, 0, -1), Close: 1}, {Time: start, Close: 2}}
+		got, err := BuildAutoPacket(p, config.Default(), BuildInput{Symbol: "QQQ", DTEMin: 1, DTEMax: 7})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Packet.Underlying.SPYDirection != tc.want {
+			t.Errorf("offset=%v direction=%q want=%q", tc.offset, got.Packet.Underlying.SPYDirection, tc.want)
+		}
+	}
+}

@@ -148,6 +148,36 @@ func BuildAutoPacket(provider Provider, cfg *config.Config, in BuildInput) (Buil
 	if err != nil {
 		return result, fmt.Errorf("auto-packet: load intraday candles for %s: %w", symbol, err)
 	}
+	spy := loadBenchmark(provider, "SPY")
+	qqq := loadBenchmark(provider, "QQQ")
+	var chain *optionsdata.Chain
+	if fp, ok := provider.(ChainFilterProvider); ok {
+		filter := ChainFilterForDTE(now, in.DTEMin, in.DTEMax)
+		if filter.ExpirationDateGTE != "" || filter.ExpirationDateLTE != "" {
+			fCopy := filter
+			result.ChainFilter = &fCopy
+			chain, err = fp.ChainFiltered(symbol, filter)
+		} else {
+			chain, err = provider.Chain(symbol)
+		}
+	} else {
+		chain, err = provider.Chain(symbol)
+	}
+	// Apply a single evaluation clock to both legs, the underlying and the packet.
+	// A caller-supplied replay time stays fixed even during a slow fetch.
+	if in.AsOf.IsZero() {
+		result.Readiness.Clock = resolveMarketClock(provider, quoteTS)
+		now = result.Readiness.Clock.Now
+		result.Packet.Timestamp = now.Format(time.RFC3339Nano)
+	}
+	result.Readiness.HasFreshData = result.Readiness.Clock.DataFreshness == FreshnessFresh
+	switch result.Readiness.Clock.DataFreshness {
+	case FreshnessStale:
+		result.ReasonCodes = append(result.ReasonCodes, "STALE_DATA")
+	case FreshnessIncomplete:
+		result.ReasonCodes = append(result.ReasonCodes, "UNDERLYING_SNAPSHOT_INCOMPLETE")
+	}
+
 	daily = barsThrough(daily, now)
 	intraday = barsThrough(intraday, now)
 	regularIntraday := regularSessionCandles(intraday, result.Readiness.Clock.Now)
@@ -160,8 +190,8 @@ func BuildAutoPacket(provider Provider, cfg *config.Config, in BuildInput) (Buil
 	result.Packet.Underlying.MajorResistance = majorResistance(quote.Last, daily)
 	result.Packet.Underlying.RelativeVolume = relativeVolume(quote.Volume, quote.RelVolume, daily, intraday)
 	result.Packet.Underlying.PremarketDirection = premarketDirection(daily, intraday)
-	result.Packet.Underlying.SPYDirection = marketDirection(provider, "SPY", now)
-	result.Packet.Underlying.QQQDirection = marketDirection(provider, "QQQ", now)
+	result.Packet.Underlying.SPYDirection = spy.direction(now)
+	result.Packet.Underlying.QQQDirection = qqq.direction(now)
 
 	vwap := features.CalculateVWAP(regularIntraday)
 	if vwap.VWAP > 0 {
@@ -190,34 +220,6 @@ func BuildAutoPacket(provider Provider, cfg *config.Config, in BuildInput) (Buil
 	applySetup(&result.Packet)
 	if result.Packet.Bias == packet.BiasUnknown {
 		result.ReasonCodes = append(result.ReasonCodes, "MARKET_CONTEXT_MIXED", "WAIT_FOR_MORNING_CONFIRMATION")
-	}
-
-	var chain *optionsdata.Chain
-	if fp, ok := provider.(ChainFilterProvider); ok {
-		filter := ChainFilterForDTE(now, in.DTEMin, in.DTEMax)
-		if filter.ExpirationDateGTE != "" || filter.ExpirationDateLTE != "" {
-			fCopy := filter
-			result.ChainFilter = &fCopy
-			chain, err = fp.ChainFiltered(symbol, filter)
-		} else {
-			chain, err = provider.Chain(symbol)
-		}
-	} else {
-		chain, err = provider.Chain(symbol)
-	}
-	// Apply a single evaluation clock to both legs, the underlying and the packet.
-	// A caller-supplied replay time stays fixed even during a slow fetch.
-	if in.AsOf.IsZero() {
-		result.Readiness.Clock = resolveMarketClock(provider, quoteTS)
-		now = result.Readiness.Clock.Now
-		result.Packet.Timestamp = now.Format(time.RFC3339Nano)
-	}
-	result.Readiness.HasFreshData = result.Readiness.Clock.DataFreshness == FreshnessFresh
-	switch result.Readiness.Clock.DataFreshness {
-	case FreshnessStale:
-		result.ReasonCodes = append(result.ReasonCodes, "STALE_DATA")
-	case FreshnessIncomplete:
-		result.ReasonCodes = append(result.ReasonCodes, "UNDERLYING_SNAPSHOT_INCOMPLETE")
 	}
 
 	if err != nil {
@@ -955,17 +957,32 @@ func barsThrough(bars []marketdata.Candle, cutoff time.Time) []marketdata.Candle
 	return out
 }
 
-func marketDirection(provider Provider, symbol string, cutoff time.Time) string {
+type benchmark struct {
+	quote *marketdata.Quote
+	daily []marketdata.Candle
+}
+
+func loadBenchmark(provider Provider, symbol string) benchmark {
 	quote, err := provider.Quote(symbol)
-	if err != nil || quote == nil || quote.Timestamp.IsZero() || quote.Timestamp.After(cutoff) {
-		return "UNKNOWN"
+	if err != nil || quote == nil || quote.Last <= 0 {
+		return benchmark{}
 	}
 	daily, err := provider.DailyCandles(symbol, 2)
-	daily = barsThrough(daily, cutoff)
-	if err != nil || len(daily) < 2 {
+	if err != nil {
+		return benchmark{}
+	}
+	return benchmark{quote, daily}
+}
+
+func (b benchmark) direction(cutoff time.Time) string {
+	if b.quote == nil || freshnessFromTimestamp(b.quote.Timestamp, cutoff) != FreshnessFresh {
 		return "UNKNOWN"
 	}
-	return directionFromPrices(quote.Last, daily[len(daily)-2].Close)
+	daily := barsThrough(b.daily, cutoff)
+	if len(daily) < 2 {
+		return "UNKNOWN"
+	}
+	return directionFromPrices(b.quote.Last, daily[len(daily)-2].Close)
 }
 
 func directionFromPrices(current, base float64) string {

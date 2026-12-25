@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/davidmiguel22573/options-scout/internal/autodata"
 	"github.com/davidmiguel22573/options-scout/internal/config"
 	"github.com/davidmiguel22573/options-scout/internal/packet"
 	"github.com/davidmiguel22573/options-scout/internal/risk"
@@ -66,5 +67,25 @@ func TestLegacyGrossOnlyCannotClearExposure(t *testing.T) {
 	r := legacyDiagnostic(strategies.Recommendation{Symbol: "PFE", Decision: strategies.DecisionCallDebitSpread, MaxRisk: 12, LongContractID: "long"})
 	if r.Decision != "WAIT" || r.WaitReason != "ALL_IN_EXPOSURE_UNVERIFIED" || r.LongContractID != "" {
 		t.Fatal(r)
+	}
+}
+
+func TestSavedPacketRequiresProviderOpenAndResearchIsWait(t *testing.T) {
+	p := packet.Packet{Symbol: "PFE", Evidence: &packet.SessionEvidence{Regular: true}}
+	cfg := config.Default()
+	at := time.Date(2026, 7, 6, 16, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		provider autodata.Provider
+		asOf     time.Time
+		reason   string
+	}{
+		{nil, time.Time{}, "MARKET_CLOCK_UNAVAILABLE"},
+		{localMockProvider{clock: &autodata.ClockInfo{Timestamp: at}}, time.Time{}, "WAIT_FOR_MARKET_OPEN"},
+		{nil, at, "RESEARCH_ONLY"},
+	} {
+		r := reopenPacket(p, "", "", 15, cfg, tc.provider, tc.asOf)
+		if r.Decision != "WAIT" || !contains(r.ReasonCodes, tc.reason) {
+			t.Fatalf("%s: %+v", tc.reason, r)
+		}
 	}
 }

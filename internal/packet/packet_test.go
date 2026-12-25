@@ -59,7 +59,7 @@ func TestRecommendGoodCallDebitPacket(t *testing.T) {
 		Notes:                "tight market",
 	}}
 
-	r := Recommend(p, "x.json", "sha", 50, config.Default())
+	r := currentTestRecommendation(p)
 	if r.Decision != strategies.DecisionCallDebitSpread {
 		t.Fatalf("decision = %s (reasons=%v wait=%q)", r.Decision, r.ReasonCodes, r.WaitReason)
 	}
@@ -94,7 +94,7 @@ func TestRecommendGoodPutDebitPacket(t *testing.T) {
 		Notes:                "tight market",
 	}}
 
-	r := Recommend(p, "x.json", "sha", 50, config.Default())
+	r := currentTestRecommendation(p)
 	if r.Decision != strategies.DecisionPutDebitSpread {
 		t.Fatalf("decision = %s (reasons=%v wait=%q)", r.Decision, r.ReasonCodes, r.WaitReason)
 	}
@@ -120,7 +120,7 @@ func TestOptimisticEstimatedDebitCannotBypassRiskCheck(t *testing.T) {
 		ShortLegOpenInterest: 1200,
 		EstimatedDebit:       0.48,
 	}}
-	r := Recommend(p, "x.json", "sha", 50, config.Default())
+	r := currentTestRecommendation(p)
 	if r.Decision != strategies.DecisionWait {
 		t.Fatalf("expected WAIT when conservative debit $55 exceeds $50 cap, got %s", r.Decision)
 	}
@@ -146,7 +146,7 @@ func TestUncloseableExitQuoteRejected(t *testing.T) {
 		ShortLegOpenInterest: 1200,
 		EstimatedDebit:       0.03,
 	}}
-	r := Recommend(p, "x.json", "sha", 50, config.Default())
+	r := currentTestRecommendation(p)
 	if r.Decision != strategies.DecisionWait {
 		t.Fatalf("expected WAIT for uncloseable exit quote, got %s", r.Decision)
 	}
@@ -191,11 +191,11 @@ func TestCrossedAndNaNQuotesRejected(t *testing.T) {
 		ShortLegOpenInterest: 1200,
 		EstimatedDebit:       0.45,
 	}}
-	if r := Recommend(p, "x.json", "sha", 50, config.Default()); r.Decision != strategies.DecisionWait {
+	if r := currentTestRecommendation(p); r.Decision != strategies.DecisionWait {
 		t.Fatalf("expected WAIT for crossed quote, got %s", r.Decision)
 	}
 	p.OptionCandidates[0].LongLegBid = math.NaN()
-	if r := Recommend(p, "x.json", "sha", 50, config.Default()); r.Decision != strategies.DecisionWait {
+	if r := currentTestRecommendation(p); r.Decision != strategies.DecisionWait {
 		t.Fatalf("expected WAIT for NaN quote, got %s", r.Decision)
 	}
 }
@@ -219,7 +219,7 @@ func TestBadLiquidityForcesWait(t *testing.T) {
 		ShortLegOpenInterest: 1200,
 		EstimatedDebit:       0.65,
 	}}
-	r := Recommend(p, "x.json", "sha", 50, config.Default())
+	r := currentTestRecommendation(p)
 	if r.Decision != strategies.DecisionWait {
 		t.Fatalf("decision = %s", r.Decision)
 	}
@@ -244,7 +244,7 @@ func TestOverMaxRiskForcesWait(t *testing.T) {
 		ShortLegOpenInterest: 1200,
 		EstimatedDebit:       0.75,
 	}}
-	r := Recommend(p, "x.json", "sha", 50, config.Default())
+	r := currentTestRecommendation(p)
 	if r.Decision != strategies.DecisionWait {
 		t.Fatalf("decision = %s", r.Decision)
 	}
@@ -254,7 +254,7 @@ func TestNoTriggerInvalidationForcesWait(t *testing.T) {
 	p := goodBasePacket()
 	p.Setup.TriggerLevel = 0
 	p.Setup.InvalidationLevel = 0
-	r := Recommend(p, "x.json", "sha", 50, config.Default())
+	r := currentTestRecommendation(p)
 	if r.Decision != strategies.DecisionWait {
 		t.Fatalf("decision = %s", r.Decision)
 	}
@@ -293,5 +293,102 @@ func goodBasePacket() Packet {
 			EarningsSoon:      false,
 			MajorNews:         "",
 		},
+	}
+}
+
+func TestReopenWithoutTrustedClockOrEvidenceWaits(t *testing.T) {
+	p := goodBasePacket()
+	p.OptionCandidates = []OptionCandidate{{
+		StrategyHint: StrategyCallDebit, Expiration: "2026-06-26", LongLegType: OptionTypeCall, ShortLegType: OptionTypeCall,
+		LongLegStrike: 500, LongLegBid: 2.45, LongLegAsk: 2.49, LongLegVolume: 250, LongLegOpenInterest: 1500,
+		ShortLegStrike: 501, ShortLegBid: 2.01, ShortLegAsk: 2.05, ShortLegVolume: 200, ShortLegOpenInterest: 1200, EstimatedDebit: 0.48,
+	}}
+	if got := Recommend(p, "", "", 50, config.Default()); got.Decision != "WAIT" {
+		t.Error("reopened historical packet produced a direction")
+	}
+	at, _ := ParseTimestamp(p.Timestamp)
+	p.OptionCandidates[0].RequestedFeed = "indicative"
+	if got := RecommendWithClock(p, "", "", 50, config.Default(), at); got.Decision != "WAIT" {
+		t.Error("indicative request with no session evidence passed")
+	}
+	if _, err := ParseTimestamp("2026-06-25 10:00:00"); err == nil {
+		t.Error("accepted timezone-free time")
+	}
+}
+
+// Supply the real evidence fields required by the current recommendation path
+// to the pre-existing scoring and pricing cases.
+func currentTestPacket(p Packet) (Packet, time.Time) {
+	at := time.Date(2026, 6, 25, 14, 30, 0, 0, time.UTC)
+	p.Timestamp = at.Format(time.RFC3339)
+	p.Evidence = &SessionEvidence{Regular: true, ChainComplete: true, OpeningRange: true, VWAP: true, UnderlyingAt: at, Close: at.Add(5 * time.Hour)}
+	for i := range p.OptionCandidates {
+		c := &p.OptionCandidates[i]
+		if c.LongContractID == "" {
+			c.LongContractID = "long"
+			c.ShortContractID = "short"
+		}
+		c.LongQuoteTimestamp, c.ShortQuoteTimestamp = p.Timestamp, p.Timestamp
+		c.LongBidSize, c.LongAskSize, c.ShortBidSize, c.ShortAskSize = 5, 5, 5, 5
+		c.LongVolumeDate, c.ShortVolumeDate = "2026-06-25", "2026-06-25"
+		c.LongOpenInterestDate, c.ShortOpenInterestDate = "2026-06-24", "2026-06-24"
+		c.LongDeliverableShares, c.ShortDeliverableShares = 100, 100
+		c.QuoteFeed, c.RequestedFeed, c.QuoteFeedProvenance = "opra", "opra", "RETURNED"
+	}
+	return p, at
+}
+
+func currentTestRecommendation(p Packet) RecommendationResult {
+	p, at := currentTestPacket(p)
+	cfg := config.Default()
+	cfg.Fees.Known = true
+	return RecommendWithClock(p, "x.json", "sha", 50, cfg, at)
+}
+
+func TestReopenRechecksSessionAndLegEvidence(t *testing.T) {
+	p := goodBasePacket()
+	p.OptionCandidates = []OptionCandidate{{
+		StrategyHint: StrategyCallDebit, Expiration: "2026-06-26", LongLegType: OptionTypeCall, ShortLegType: OptionTypeCall,
+		LongContractID: "QQQ260626C00500000", ShortContractID: "QQQ260626C00501000",
+		LongLegStrike: 500, LongLegBid: 2.45, LongLegAsk: 2.49, LongLegVolume: 250, LongLegOpenInterest: 1500,
+		ShortLegStrike: 501, ShortLegBid: 2.01, ShortLegAsk: 2.05, ShortLegVolume: 200, ShortLegOpenInterest: 1200, EstimatedDebit: 0.48,
+	}}
+	for reason, mutate := range map[string]func(*SessionEvidence, *OptionCandidate, *config.Config){
+		"":                     func(*SessionEvidence, *OptionCandidate, *config.Config) {},
+		"PARTIAL_OPTION_CHAIN": func(e *SessionEvidence, _ *OptionCandidate, _ *config.Config) { e.ChainComplete = false },
+		"WAIT_FOR_MARKET_OPEN": func(e *SessionEvidence, _ *OptionCandidate, _ *config.Config) { e.Regular = false },
+		"STALE_DATA": func(e *SessionEvidence, _ *OptionCandidate, _ *config.Config) {
+			e.UnderlyingAt = e.UnderlyingAt.Add(-21 * time.Minute)
+		},
+		"OPENING_RANGE_UNAVAILABLE":      func(e *SessionEvidence, _ *OptionCandidate, _ *config.Config) { e.OpeningRange = false },
+		"VWAP_UNAVAILABLE":               func(e *SessionEvidence, _ *OptionCandidate, _ *config.Config) { e.VWAP = false },
+		"MISSING_QUOTE_SIZE":             func(_ *SessionEvidence, c *OptionCandidate, _ *config.Config) { c.LongAskSize = 0 },
+		"INDICATIVE_QUOTE":               func(_ *SessionEvidence, c *OptionCandidate, _ *config.Config) { c.RequestedFeed = "indicative" },
+		"MISSING_OPTION_QUOTE_TIMESTAMP": func(_ *SessionEvidence, c *OptionCandidate, _ *config.Config) { c.ShortQuoteTimestamp = "" },
+		"INVALID_LIQUIDITY_DATE":         func(_ *SessionEvidence, c *OptionCandidate, _ *config.Config) { c.ShortVolumeDate = "2026-06-24" },
+		"STRATEGY_NOT_ALLOWED": func(_ *SessionEvidence, _ *OptionCandidate, cfg *config.Config) {
+			cfg.Filters.AllowedStrategies = []string{"PUT_DEBIT_SPREAD"}
+		},
+		"NO_ALLOWED_SPREAD_WIDTH": func(_ *SessionEvidence, _ *OptionCandidate, cfg *config.Config) {
+			cfg.Filters.AllowedWidths = []float64{2}
+		},
+	} {
+		q, at := currentTestPacket(p)
+		cfg := config.Default()
+		cfg.Fees.Known = true
+		mutate(q.Evidence, &q.OptionCandidates[0], cfg)
+		r := RecommendWithClock(q, "", "", 50, cfg, at)
+		if reason == "" {
+			if r.Decision != strategies.DecisionCallDebitSpread {
+				t.Fatal(r.ReasonCodes)
+			}
+			for _, later := range []time.Time{at.Add(6 * time.Minute), at.Add(5 * time.Hour), at.AddDate(0, 0, 4)} {
+				if got := RecommendWithClock(q, "", "", 50, cfg, later); got.Decision != "WAIT" {
+					t.Fatal(later)
+				}
+			}
+		} else if r.Decision != "WAIT" || !containsString(r.ReasonCodes, reason) {
+			t.Errorf("want %s got %v", reason, r.ReasonCodes)
+		}
 	}
 }

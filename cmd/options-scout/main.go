@@ -427,6 +427,7 @@ func packetValidateCmd() *cobra.Command {
 }
 
 func recommendPacketCmd() *cobra.Command {
+	var asOfRaw string
 	var paths exposurePaths
 	var (
 		packetPath string
@@ -448,8 +449,18 @@ func recommendPacketCmd() *cobra.Command {
 				return err
 			}
 
-			rec := packet.Recommend(p, packetPath, packet.SHA256(data), maxRisk, cfg)
-			rec = paths.enforce(rec, cfg, time.Now())
+			var provider autodata.Provider
+			var asOf time.Time
+			if asOfRaw != "" {
+				asOf, err = packet.ParseTimestamp(asOfRaw)
+				if err != nil || asOf.IsZero() {
+					return fmt.Errorf("invalid --as-of, expected RFC3339")
+				}
+			} else if p.Evidence != nil {
+				provider, _ = autodata.NewProvider(cfg)
+			}
+			rec := reopenPacket(p, packetPath, packet.SHA256(data), maxRisk, cfg, provider, asOf)
+			rec = paths.enforce(rec, cfg, rec.Timestamp)
 			rendered := packet.RenderRecommendation(rec)
 			fmt.Println(rendered)
 
@@ -489,7 +500,7 @@ func recommendPacketCmd() *cobra.Command {
 				ReasonCodes:     rec.ReasonCodes,
 			}
 			entry.Debit = signedPremium(rec.DebitOrCredit)
-			journalPath, err := appendJournalEntry(!noJournal, "", entry)
+			journalPath, err := appendJournalEntry(!noJournal && asOf.IsZero(), "", entry)
 			if err != nil {
 				return err
 			}
@@ -504,6 +515,7 @@ func recommendPacketCmd() *cobra.Command {
 	cmd.Flags().Float64Var(&maxRisk, "max-risk", 0, "Override max risk per trade (USD)")
 	cmd.Flags().StringVar(&cfgPath, "config", "", "Path to config YAML")
 	cmd.Flags().BoolVar(&noJournal, "no-journal", false, "Skip journaling for this run")
+	cmd.Flags().StringVar(&asOfRaw, "as-of", "", "Historical RFC3339 evaluation, research only (WAIT, no journal)")
 	paths.flags(cmd)
 	return cmd
 }
@@ -970,7 +982,7 @@ func runAutoRecommendWithProvider(provider autodata.Provider, cfg *config.Config
 	if built.Fatal {
 		rec = autodata.BuildWaitRecommendation(built, packetPath, packetSHA)
 	} else {
-		rec = packet.Recommend(built.Packet, packetPath, packetSHA, maxRisk, cfg)
+		rec = packet.RecommendWithClock(built.Packet, packetPath, packetSHA, maxRisk, cfg, built.Readiness.Clock.Now)
 	}
 	rec = enforceSessionPolicy(rec, built, premarketPlan)
 	rec.ReasonCodes = mergeReasonCodes(built.ReasonCodes, rec.ReasonCodes)
@@ -1224,4 +1236,31 @@ func mergeReasonCodes(groups ...[]string) []string {
 		}
 	}
 	return out
+}
+
+func reopenPacket(p packet.Packet, path, sha string, maxRisk float64, cfg *config.Config, provider autodata.Provider, asOf time.Time) packet.RecommendationResult {
+	if !asOf.IsZero() {
+		r := packet.RecommendWithClock(p, path, sha, maxRisk, cfg, asOf)
+		research := blockedRecommendation(r, "RESEARCH_ONLY")
+		research.Score = r.Score
+		research.MissingFields = r.MissingFields
+		return research
+	}
+	wait := func(code string) packet.RecommendationResult {
+		return blockedRecommendation(packet.RecommendationResult{Symbol: p.Symbol, PacketPath: path, PacketSHA256: sha, Timestamp: time.Now(), Validation: packet.Validate(p)}, code)
+	}
+	if p.Evidence == nil {
+		return wait("MISSING_SESSION_EVIDENCE")
+	}
+	if provider == nil {
+		return wait("MARKET_CLOCK_UNAVAILABLE")
+	}
+	clock, err := provider.MarketClock()
+	if err != nil || clock == nil || clock.Timestamp.IsZero() {
+		return wait("MARKET_CLOCK_UNAVAILABLE")
+	}
+	if !clock.IsOpen || !clock.Timestamp.Before(clock.NextClose) {
+		return wait("WAIT_FOR_MARKET_OPEN")
+	}
+	return packet.RecommendWithClock(p, path, sha, maxRisk, cfg, clock.Timestamp)
 }

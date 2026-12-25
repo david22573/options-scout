@@ -240,3 +240,15 @@ func maxInt(a, b int) int {
 	}
 	return a
 }
+
+// RequireQuoteEvidence tightens data requirements without changing account
+// limits, allowed structures or the supplied cost schedule.
+func RequireQuoteEvidence(f FilterConfig) FilterConfig {
+	floor := SmallAccountProfile().Filters
+	f.RequireQuoteSizes = true
+	f.RequireStandardDeliverable = true
+	f.DisallowUnknownCosts = true
+	f.MaxOptionQuoteAgeSec = minPositiveInt(f.MaxOptionQuoteAgeSec, floor.MaxOptionQuoteAgeSec)
+	f.MaxLegQuoteSkewSec = minPositiveInt(f.MaxLegQuoteSkewSec, floor.MaxLegQuoteSkewSec)
+	return f
+}

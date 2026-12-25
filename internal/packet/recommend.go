@@ -53,18 +53,18 @@ type RecommendationResult struct {
 }
 
 func Recommend(p Packet, packetPath string, packetSHA string, maxRisk float64, cfg *config.Config) RecommendationResult {
-	var asOf time.Time
-	if parsed, err := ParseTimestamp(p.Timestamp); err == nil {
-		asOf = parsed
-	}
-	return RecommendWithClock(p, packetPath, packetSHA, maxRisk, cfg, asOf)
+	// A saved timestamp cannot establish a current market session.
+	return RecommendWithClock(p, packetPath, packetSHA, maxRisk, cfg, time.Time{})
 }
 
-// RecommendWithClock evaluates a packet using an injected exchange-local reference clock for DTE and expiration checks.
+// RecommendWithClock requires the caller to confirm a current open market.
 func RecommendWithClock(p Packet, packetPath string, packetSHA string, maxRisk float64, cfg *config.Config, asOf time.Time) RecommendationResult {
-	if asOf.IsZero() {
-		asOf = time.Now()
+	if cfg == nil {
+		cfg = config.Default()
 	}
+	strict := *cfg
+	strict.Filters = config.RequireQuoteEvidence(cfg.Filters)
+	cfg = &strict
 	validation := Validate(p)
 	dteMin, dteMax := p.DTEMin, p.DTEMax
 	hasDTEBounds := p.DTEMax > 0
@@ -88,6 +88,11 @@ func RecommendWithClock(p Packet, packetPath string, packetSHA string, maxRisk f
 		Validation:   validation,
 	}
 
+	if code := p.sessionBlock(asOf); code != "" {
+		result.WaitReason = code
+		result.ReasonCodes = []string{code}
+		return result
+	}
 	if len(validation.MissingFields) > 0 || len(validation.Errors) > 0 || validation.TemplateMode {
 		result.ReasonCodes = append(result.ReasonCodes, "MISSING_FIELDS")
 		if containsString(validation.MissingFields, "setup.trigger_level") {
@@ -106,7 +111,7 @@ func RecommendWithClock(p Packet, packetPath string, packetSHA string, maxRisk f
 		return result
 	}
 
-	if maxRisk <= 0 {
+	if maxRisk <= 0 || maxRisk > p.AccountMaxRisk {
 		maxRisk = p.AccountMaxRisk
 	}
 	if cfg != nil && cfg.Account.MaxRiskPerTrade > 0 && maxRisk > cfg.Account.MaxRiskPerTrade {
@@ -242,18 +247,15 @@ func evaluateCandidate(p Packet, c OptionCandidate, maxRisk float64, cfg *config
 	}
 	if !asOf.IsZero() && hasDTEBounds {
 		dte := optionsdata.CalendarDTE(asOf, exp)
-		if dte < dteMin || dte > dteMax {
+		if dte < dteMin || dte > dteMax || dte < cfg.Filters.MinDTEDebit || (cfg.Filters.MaxDTEDebit > 0 && dte > cfg.Filters.MaxDTEDebit) {
 			return recommendationCandidate{
 				waitReason:  fmt.Sprintf("calendar DTE %d outside [%d, %d]", dte, dteMin, dteMax),
 				reasonCodes: []string{"DTE_OUT_OF_WINDOW"},
 			}
 		}
 	}
-	if c.Indicative || strings.EqualFold(c.QuoteFeed, "indicative") {
-		return recommendationCandidate{
-			waitReason:  "indicative quote rejected",
-			reasonCodes: []string{"INDICATIVE_QUOTE"},
-		}
+	if code := candidateBlock(c, asOf, cfg.Filters); code != "" {
+		return recommendationCandidate{waitReason: code, reasonCodes: []string{code}}
 	}
 	if c.LongLegBid > c.LongLegAsk || c.ShortLegBid > c.ShortLegAsk {
 		return recommendationCandidate{

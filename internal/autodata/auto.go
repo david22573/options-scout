@@ -628,29 +628,9 @@ func evaluatePair(
 	} else if long.Bid > long.Ask || short.Bid > short.Ask {
 		reasons = append(reasons, "CROSSED_QUOTE")
 	}
-	if cfg.Filters.RequireQuoteSizes && (long.BidSize <= 0 || long.AskSize <= 0 || short.BidSize <= 0 || short.AskSize <= 0) {
-		reasons = append(reasons, "MISSING_QUOTE_SIZE")
-	}
-	if long.QuoteTimestamp.After(asOf) || short.QuoteTimestamp.After(asOf) {
-		reasons = append(reasons, "FUTURE_OPTION_QUOTE")
-	}
-	if !long.QuoteTimestamp.IsZero() && !short.QuoteTimestamp.IsZero() {
-		ageLong := asOf.Sub(long.QuoteTimestamp).Seconds()
-		ageShort := asOf.Sub(short.QuoteTimestamp).Seconds()
-		maxAge := math.Max(ageLong, ageShort)
-		ev.QuoteAgeSec = &maxAge
-		skew := math.Abs(long.QuoteTimestamp.Sub(short.QuoteTimestamp).Seconds())
-		ev.LegSkewSec = &skew
-
-		if cfg.Filters.MaxOptionQuoteAgeSec > 0 && maxAge > float64(cfg.Filters.MaxOptionQuoteAgeSec) {
-			reasons = append(reasons, "STALE_OPTION_QUOTE")
-		}
-		if cfg.Filters.MaxLegQuoteSkewSec > 0 && skew > float64(cfg.Filters.MaxLegQuoteSkewSec) {
-			reasons = append(reasons, "UNSYNCHRONIZED_LEG_QUOTES")
-		}
-	} else if in.StrictQuotes || cfg.Filters.MaxOptionQuoteAgeSec > 0 {
-		reasons = append(reasons, "MISSING_OPTION_QUOTE_TIMESTAMP")
-	}
+	quoteReasons, age, skew := packet.QuoteEvidence(cand, asOf, cfg.Filters, in.StrictQuotes)
+	ev.QuoteAgeSec, ev.LegSkewSec = age, skew
+	reasons = append(reasons, quoteReasons...)
 
 	// 4. Relative bid-ask spread width per leg.
 	if long.Bid > 0 && long.Ask >= long.Bid && short.Bid > 0 && short.Ask >= short.Bid {
@@ -661,9 +641,6 @@ func evaluatePair(
 
 	// 5. Daily volume and open interest liquidity (never substitute latest trade size).
 	if in.StrictQuotes {
-		if !long.ValidLiquidityDates(asOf) || !short.ValidLiquidityDates(asOf) {
-			reasons = append(reasons, "INVALID_LIQUIDITY_DATE")
-		}
 		if !long.VolumeKnown || !short.VolumeKnown {
 			reasons = append(reasons, "MISSING_DAILY_VOLUME")
 		}
@@ -1092,6 +1069,17 @@ func recommendationAllowed(readiness Readiness, chainPartial bool) bool {
 
 func finalizeBuildResult(result BuildResult) BuildResult {
 	result.Readiness.Reasons = readinessReasons(result)
+	clock := result.Readiness.Clock
+	e := &packet.SessionEvidence{
+		Regular:       clock.Session == SessionRegular && clock.UsedProviderClock,
+		ChainComplete: result.Readiness.OptionChainsLoaded && !result.ChainPartial && result.ChainCoverage == "COMPLETE",
+		OpeningRange:  result.Readiness.OpeningRangeAvailable, VWAP: result.Readiness.VWAPAvailable,
+		UnderlyingAt: clock.QuoteTimestamp, Blockers: result.Readiness.Reasons,
+	}
+	if clock.NextCloseTime != nil {
+		e.Close = *clock.NextCloseTime
+	}
+	result.Packet.Evidence = e
 	result.Readiness.RecommendationAllowed = recommendationAllowed(result.Readiness, result.ChainPartial)
 	return dedupeReasons(result)
 }

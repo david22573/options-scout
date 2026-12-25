@@ -8,6 +8,7 @@ import (
 	"github.com/davidmiguel22573/options-scout/internal/config"
 	"github.com/davidmiguel22573/options-scout/internal/marketdata"
 	"github.com/davidmiguel22573/options-scout/internal/optionsdata"
+	"github.com/davidmiguel22573/options-scout/internal/packet"
 )
 
 // skewProvider simulates a live scan where the option chain fetch takes 90 seconds:
@@ -189,5 +190,25 @@ func TestPostChainCloseAndClockLoss(t *testing.T) {
 				t.Fatalf("wrong close or 0DTE result %+v %v", b.Readiness, b.ReasonCodes)
 			}
 		}
+	}
+}
+
+func TestAutoPacketPersistsPartialChainBlock(t *testing.T) {
+	p, _ := newSkewProvider(t)
+	p.base.chain.Partial = true
+	built, err := BuildAutoPacket(p, config.Default(), BuildInput{Symbol: "QQQ", MaxRisk: 50, DTEMin: 1, DTEMax: 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := t.TempDir() + "/saved.json"
+	if err := packet.Write(path, built.Packet); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := packet.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Evidence == nil || got.Evidence.ChainComplete || !hasReason(got.Evidence.Blockers, "PARTIAL_OPTION_CHAIN") {
+		t.Fatalf("lost evidence %+v", got.Evidence)
 	}
 }

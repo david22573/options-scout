@@ -67,6 +67,7 @@ const (
 )
 
 type Packet struct {
+	Evidence         *SessionEvidence  `json:"session_evidence,omitempty"`
 	Symbol           string            `json:"symbol"`
 	Timestamp        string            `json:"timestamp"`
 	AccountMaxRisk   float64           `json:"account_max_risk"`
@@ -215,11 +216,7 @@ func ParseTimestamp(v string) (time.Time, error) {
 	if err == nil {
 		return t, nil
 	}
-	t, err = time.Parse("2006-01-02 15:04:05", v)
-	if err == nil {
-		return t, nil
-	}
-	return time.Time{}, fmt.Errorf("timestamp must be RFC3339 or 2006-01-02 15:04:05")
+	return time.Time{}, fmt.Errorf("timestamp must be RFC3339 with an explicit timezone")
 }
 
 func boolPtr(v bool) *bool {

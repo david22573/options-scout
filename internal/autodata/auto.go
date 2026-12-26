@@ -219,22 +219,17 @@ func BuildAutoPacket(provider Provider, cfg *config.Config, in BuildInput) (Buil
 			result = addReason(addReason(result, "EXCHANGE_DATE_CHANGED"), "COMPUTATION_SKIPPED_CLOCK_UNAVAILABLE")
 			return finalizeBuildResult(result), nil
 		}
-		if before.UsedProviderClock && after.UsedProviderClock && before.NextCloseTime != nil && after.NextCloseTime != nil {
-			beforeDate := before.NextCloseTime.In(ny).Format(time.DateOnly)
-			afterDate := after.Now.In(ny).Format(time.DateOnly)
-			afterCloseDate := after.NextCloseTime.In(ny).Format(time.DateOnly)
-			if beforeDate == afterDate && afterCloseDate != afterDate {
-				// Retain the trusted same-session close (e.g. an early-close day) when the
-				// provider has rolled NextClose to the following session.
-				closeOverride = before.NextCloseTime
-			} else {
+		// Choose one trusted close for the session. A same-day worker observation is
+		// always at least as tight as a later one, so it is kept unless the provider
+		// reports an earlier same-day close.
+		sameDay := func(t time.Time) bool { return t.In(ny).Format(time.DateOnly) == after.Now.In(ny).Format(time.DateOnly) }
+		switch {
+		case before.UsedProviderClock && before.NextCloseTime != nil && sameDay(*before.NextCloseTime):
+			closeOverride = before.NextCloseTime
+			if after.UsedProviderClock && after.NextCloseTime != nil && sameDay(*after.NextCloseTime) && after.NextCloseTime.Before(*closeOverride) {
 				closeOverride = after.NextCloseTime
 			}
-		} else if before.UsedProviderClock && after.NextCloseTime != nil {
-			closeOverride = after.NextCloseTime
-		} else if before.UsedProviderClock && before.NextCloseTime != nil {
-			closeOverride = before.NextCloseTime
-		} else if after.UsedProviderClock && after.NextCloseTime != nil {
+		case after.UsedProviderClock && after.Session != SessionUnknown && after.NextCloseTime != nil:
 			// A host-fallback pre-chain clock never supplies a trusted close; only the
 			// post-chain provider clock may.
 			closeOverride = after.NextCloseTime

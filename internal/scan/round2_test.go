@@ -13,6 +13,7 @@ import (
 	"github.com/davidmiguel22573/options-scout/internal/autodata"
 	"github.com/davidmiguel22573/options-scout/internal/config"
 	"github.com/davidmiguel22573/options-scout/internal/earnings"
+	"github.com/davidmiguel22573/options-scout/internal/marketdata"
 	"github.com/davidmiguel22573/options-scout/internal/optionsdata"
 	"github.com/davidmiguel22573/options-scout/internal/replay"
 	"github.com/davidmiguel22573/options-scout/internal/risk"
@@ -575,5 +576,51 @@ func TestTotalClockLossClearsAsOfAndTradeDate(t *testing.T) {
 	cov := rep.Coverage.PerSymbolStatus[0]
 	if cov.Complete || cov.Session != string(autodata.SessionUnknown) {
 		t.Fatalf("total clock loss coverage must be UNKNOWN/incomplete: %+v", cov)
+	}
+}
+
+// zeroLastQuoteProvider returns a fresh quote timestamp but a non-positive price.
+type zeroLastQuoteProvider struct{ *advancingClockProvider }
+
+func (p *zeroLastQuoteProvider) Quote(symbol string) (*marketdata.Quote, error) {
+	q, err := p.advancingClockProvider.Quote(symbol)
+	if err != nil || q == nil {
+		return q, err
+	}
+	cp := *q
+	cp.Last = 0
+	return &cp, nil
+}
+
+func TestZeroPriceFreshQuoteKeepsIncompleteCoverage(t *testing.T) {
+	ny, _ := time.LoadLocation("America/New_York")
+	t0 := time.Date(2026, 7, 6, 10, 30, 0, 0, ny)
+	rp := replay.NewReplayProvider("../../examples/replay/pfe_small_account", t0)
+	acct, err := rp.AccountState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &zeroLastQuoteProvider{advancingClockProvider: &advancingClockProvider{rp: rp, t0: t0}}
+	rep, err := Run(context.Background(), Options{
+		Symbols:      []string{"PFE"},
+		Provider:     p,
+		Cfg:          config.SmallAccountProfile(),
+		StrictQuotes: true,
+		Shortlist:    true,
+		AccountState: acct,
+		Earnings:     fakeEarningsProvider{cov: earnings.Coverage{Known: true}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Shortlist) != 0 {
+		t.Fatalf("zero-price quote must not shortlist: %+v", rep.Shortlist)
+	}
+	cov := rep.Coverage.PerSymbolStatus[0]
+	if cov.Complete || cov.DataFreshness != string(autodata.FreshnessIncomplete) {
+		t.Fatalf("zero-price fresh quote must stay INCOMPLETE: %+v", cov)
+	}
+	if !hasStr(cov.ReasonCodes, "UNDERLYING_SNAPSHOT_INCOMPLETE") {
+		t.Fatalf("coverage must disclose UNDERLYING_SNAPSHOT_INCOMPLETE: %v", cov.ReasonCodes)
 	}
 }

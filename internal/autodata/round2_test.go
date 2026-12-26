@@ -146,3 +146,18 @@ func TestEarlyCloseRetainedWhenProviderRollsNextClose(t *testing.T) {
 		t.Fatalf("same-day rollover must not be treated as a date change: %v", res.ReasonCodes)
 	}
 }
+
+func TestLaterSameDayCloseNeverWidensEarlierEarlyClose(t *testing.T) {
+	base, t0 := fixedClockMockProvider(t)
+	ny := optionsdata.ExchangeLocation()
+	earlyClose := time.Date(t0.Year(), t0.Month(), t0.Day(), 13, 0, 0, 0, ny)
+	wideClose := time.Date(t0.Year(), t0.Month(), t0.Day(), 16, 0, 0, 0, ny)
+	p := &rollCloseProvider{mockProvider: base, day: t0, close1: earlyClose, close2: wideClose}
+	res, err := BuildAutoPacket(p, config.Default(), BuildInput{Symbol: "QQQ", MaxRisk: 50, DTEMin: 1, DTEMax: 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.TrustedClose == nil || !res.TrustedClose.Equal(earlyClose) {
+		t.Fatalf("earlier same-day early close must be retained, got %v", res.TrustedClose)
+	}
+}

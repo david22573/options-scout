@@ -1186,6 +1186,7 @@ func runAutoPlanWithProvider(provider autodata.Provider, cfg *config.Config, sym
 		reason = "premarket is not a live entry window"
 	}
 	untrusted := built.Fatal ||
+		built.Readiness.Clock.Session == autodata.SessionUnknown ||
 		built.Readiness.Clock.DataFreshness != autodata.FreshnessFresh ||
 		!built.Readiness.OpeningRangeAvailable ||
 		!built.Readiness.VWAPAvailable ||

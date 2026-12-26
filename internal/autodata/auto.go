@@ -174,9 +174,6 @@ func BuildAutoPacket(provider Provider, cfg *config.Config, in BuildInput) (Buil
 	// Apply a single evaluation clock to both legs, the underlying and the packet.
 	// A caller-supplied replay time stays fixed even during a slow fetch.
 	var closeOverride *time.Time
-	if result.Readiness.Clock.NextCloseTime != nil {
-		closeOverride = result.Readiness.Clock.NextCloseTime
-	}
 	if in.AsOf.IsZero() {
 		before := result.Readiness.Clock
 		after := resolveMarketClock(provider, quoteTS)
@@ -222,7 +219,7 @@ func BuildAutoPacket(provider Provider, cfg *config.Config, in BuildInput) (Buil
 			result = addReason(addReason(result, "EXCHANGE_DATE_CHANGED"), "COMPUTATION_SKIPPED_CLOCK_UNAVAILABLE")
 			return finalizeBuildResult(result), nil
 		}
-		if before.UsedProviderClock && before.NextCloseTime != nil && after.NextCloseTime != nil {
+		if before.UsedProviderClock && after.UsedProviderClock && before.NextCloseTime != nil && after.NextCloseTime != nil {
 			beforeDate := before.NextCloseTime.In(ny).Format(time.DateOnly)
 			afterDate := after.Now.In(ny).Format(time.DateOnly)
 			afterCloseDate := after.NextCloseTime.In(ny).Format(time.DateOnly)
@@ -233,12 +230,20 @@ func BuildAutoPacket(provider Provider, cfg *config.Config, in BuildInput) (Buil
 			} else {
 				closeOverride = after.NextCloseTime
 			}
-		} else if after.NextCloseTime != nil {
+		} else if before.UsedProviderClock && after.NextCloseTime != nil {
+			closeOverride = after.NextCloseTime
+		} else if before.UsedProviderClock && before.NextCloseTime != nil {
+			closeOverride = before.NextCloseTime
+		} else if after.UsedProviderClock && after.NextCloseTime != nil {
+			// A host-fallback pre-chain clock never supplies a trusted close; only the
+			// post-chain provider clock may.
 			closeOverride = after.NextCloseTime
 		}
 		result.Readiness.Clock = after
 		now = after.Now
 		result.Packet.Timestamp = now.Format(time.RFC3339Nano)
+	} else if result.Readiness.Clock.UsedProviderClock && result.Readiness.Clock.NextCloseTime != nil {
+		closeOverride = result.Readiness.Clock.NextCloseTime
 	}
 	if closeOverride != nil {
 		c := *closeOverride

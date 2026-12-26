@@ -143,6 +143,7 @@ type capProvider struct {
 	quoteTS  time.Time
 	chainTS  time.Time
 	daily    []marketdata.Candle
+	intra    []marketdata.Candle
 	chainErr map[string]error
 	quoteErr map[string]error
 }
@@ -156,7 +157,7 @@ func (p *capProvider) Quote(symbol string) (*marketdata.Quote, error) {
 }
 func (p *capProvider) DailyCandles(string, int) ([]marketdata.Candle, error) { return p.daily, nil }
 func (p *capProvider) IntradayCandles(string, string, int) ([]marketdata.Candle, error) {
-	return nil, nil
+	return p.intra, nil
 }
 func (p *capProvider) Chain(symbol string) (*optionsdata.Chain, error) {
 	if err := p.chainErr[symbol]; err != nil {
@@ -255,6 +256,17 @@ func TestCollectFailedChainLeavesNoUnderlyingOrphan(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "underlying", "PFE.json")); err != nil {
 		t.Fatalf("captured symbol underlying missing: %v", err)
 	}
+	var m Manifest
+	raw, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Symbols) != 1 || m.Symbols[0] != "PFE" {
+		t.Fatalf("manifest must list only captured symbols: %v", m.Symbols)
+	}
 }
 
 func TestCollectRejectsSymlinkOutDir(t *testing.T) {
@@ -265,5 +277,22 @@ func TestCollectRejectsSymlinkOutDir(t *testing.T) {
 	}
 	if _, err := CollectSnapshot(context.Background(), newCapProvider(), []string{"PFE"}, link, time.Time{}); err == nil {
 		t.Fatal("symlink output directory must be rejected")
+	}
+}
+
+func TestCollectRejectsParentRelativeOutDir(t *testing.T) {
+	for _, dir := range []string{"../..", "..", "."} {
+		if _, err := CollectSnapshot(context.Background(), newCapProvider(), []string{"PFE"}, dir, time.Time{}); err == nil {
+			t.Fatalf("outDir %q must be rejected", dir)
+		}
+	}
+}
+
+func TestCollectRejectsPostCutoffIntradayBar(t *testing.T) {
+	p := newCapProvider()
+	p.intra = []marketdata.Candle{{Time: p.clock.Timestamp.Add(90 * time.Second), Open: 24, High: 25, Low: 24, Close: 24.5, Volume: 1000}}
+	dir := filepath.Join(t.TempDir(), "cap")
+	if _, err := CollectSnapshot(context.Background(), p, []string{"PFE"}, dir, time.Time{}); err == nil {
+		t.Fatal("intraday bar after capture cutoff must fail the capture")
 	}
 }

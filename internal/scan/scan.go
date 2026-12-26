@@ -465,6 +465,10 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 			}
 
 			complete := !built.EvaluationAborted && built.Readiness.OptionChainsLoaded && !built.ChainPartial && built.Readiness.HasQuote
+			workerFreshness := string(built.Readiness.Clock.DataFreshness)
+			if !built.Readiness.HasQuote {
+				workerFreshness = string(autodata.FreshnessIncomplete)
+			}
 			cov := SymbolCoverage{
 				Symbol:               symbol,
 				AssetClass:           assetClass,
@@ -474,7 +478,7 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 				ChainPartialReason:   built.ChainPartialReason,
 				PacketSHA256:         packetSHA,
 				Session:              string(built.Readiness.Clock.Session),
-				DataFreshness:        string(built.Readiness.Clock.DataFreshness),
+				DataFreshness:        workerFreshness,
 				EarningsKnown:        in.EarningsKnown != nil && *in.EarningsKnown,
 				EarningsSoon:         in.EarningsSoon,
 				EarningsExempt:       isExempt,
@@ -518,6 +522,7 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 	// that cutoff and the final account/exposure snapshot before publication.
 	finalSession := ""
 	clockUnavailable := false
+	exchangeDateChanged := false
 	var finalClock *autodata.ClockInfo
 	if buildAsOf.IsZero() {
 		maxTrusted := startProviderTime
@@ -546,6 +551,7 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 					r.built.Readiness.Clock.Now.In(ny).Format(time.DateOnly) != finalDate {
 					// A worker crossed an exchange-date boundary during publication.
 					clockUnavailable = true
+					exchangeDateChanged = true
 				}
 			}
 		}
@@ -615,7 +621,7 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 	// cutoff and one final exposure snapshot.
 	if buildAsOf.IsZero() {
 		var closeOverride *time.Time
-		if finalClock != nil && !finalClock.NextClose.IsZero() {
+		if !clockUnavailable && finalClock != nil && !finalClock.NextClose.IsZero() {
 			nc := finalClock.NextClose
 			closeOverride = &nc
 		}
@@ -624,6 +630,9 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 			if !r.hasBuilt {
 				if clockUnavailable {
 					r.cov.ReasonCodes = uniqueStrings(append(r.cov.ReasonCodes, "MARKET_CLOCK_UNAVAILABLE"))
+					if exchangeDateChanged {
+						r.cov.ReasonCodes = uniqueStrings(append(r.cov.ReasonCodes, "EXCHANGE_DATE_CHANGED"))
+					}
 				}
 				continue
 			}
@@ -637,6 +646,9 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 			}
 			if clockUnavailable {
 				blocks = append(blocks, "MARKET_CLOCK_UNAVAILABLE")
+				if exchangeDateChanged {
+					blocks = append(blocks, "EXCHANGE_DATE_CHANGED")
+				}
 			} else {
 				switch autodata.MarketSession(finalSession) {
 				case autodata.SessionClosed, autodata.SessionAfterHours:
@@ -648,6 +660,11 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 				}
 			}
 			freshness := autodata.FreshnessAt(r.built.Readiness.Clock.QuoteTimestamp, asOf)
+			if !r.built.Readiness.HasQuote {
+				// A fresh timestamp with a missing/invalid price is still an incomplete
+				// underlying snapshot; never re-derive it as FRESH.
+				freshness = autodata.FreshnessIncomplete
+			}
 			switch freshness {
 			case autodata.FreshnessStale:
 				blocks = append(blocks, "STALE_DATA")
@@ -658,8 +675,14 @@ func Run(ctx context.Context, opts Options) (ScanReport, error) {
 			if r.built.TrustedClose != nil && !asOf.IsZero() {
 				ny := optionsdata.ExchangeLocation()
 				if r.built.TrustedClose.In(ny).Format(time.DateOnly) == asOf.In(ny).Format(time.DateOnly) {
-					c := *r.built.TrustedClose
-					rowClose = &c
+					// Only adopt a worker close that is present, same-day, and never later
+					// than an already tighter publication close.
+					if rowClose == nil ||
+						rowClose.In(ny).Format(time.DateOnly) != asOf.In(ny).Format(time.DateOnly) ||
+						r.built.TrustedClose.Before(*rowClose) {
+						c := *r.built.TrustedClose
+						rowClose = &c
+					}
 				}
 			}
 			complete := !clockUnavailable && !r.built.EvaluationAborted && r.built.Readiness.OptionChainsLoaded && !r.built.ChainPartial && r.built.Readiness.HasQuote

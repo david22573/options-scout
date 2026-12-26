@@ -295,18 +295,46 @@ func TestAutoRecommendNoJournalDoesNotCreateJournalFile(t *testing.T) {
 }
 
 func TestAutoPlanUnknownSessionEmitsClockWait(t *testing.T) {
-	p := autodataTestProvider()
 	ny, _ := time.LoadLocation("America/New_York")
-	sat := time.Date(2026, 7, 4, 11, 0, 0, 0, ny)
-	p.clock = &autodata.ClockInfo{Timestamp: sat, IsOpen: true, NextClose: sat.Add(2 * time.Hour), NextOpen: sat.Add(20 * time.Hour)}
-	out, err := runAutoPlanWithProvider(p, config.Default(), "QQQ", 50, 1, 7)
+	ts := time.Date(2026, 7, 7, 16, 5, 0, 0, ny)
+	closeAt := time.Date(2026, 7, 7, 16, 0, 0, 0, ny)
+	p := autodataTestProvider()
+	// Stuck open flag after the regular close: session classifies UNKNOWN even
+	// though quotes, 35 regular-session bars and a complete chain are present.
+	p.clock = &autodata.ClockInfo{Timestamp: ts, IsOpen: true, NextClose: closeAt, NextOpen: closeAt.Add(17 * time.Hour)}
+	for _, sym := range []string{"QQQ", "SPY"} {
+		q := p.quotes[sym]
+		q.Timestamp = ts.Add(-time.Minute)
+		q.Last = 505
+		p.quotes[sym] = q
+	}
+	p.daily = []marketdata.Candle{
+		{Time: time.Date(2026, 7, 2, 0, 0, 0, 0, ny), Open: 497, High: 500, Low: 496, Close: 498, Volume: 1000000},
+		{Time: time.Date(2026, 7, 6, 0, 0, 0, 0, ny), Open: 498, High: 502, Low: 497, Close: 500, Volume: 1100000},
+		{Time: time.Date(2026, 7, 7, 0, 0, 0, 0, ny), Open: 501, High: 506, Low: 500, Close: 505, Volume: 1200000},
+	}
+	intra := make([]marketdata.Candle, 0, 35)
+	for i := 0; i < 35; i++ {
+		tm := time.Date(2026, 7, 7, 9, 30, 0, 0, ny).Add(time.Duration(i) * time.Minute)
+		px := 500.0 + float64(i)*0.1
+		intra = append(intra, marketdata.Candle{Time: tm, Open: px, High: px + 0.2, Low: px - 0.1, Close: px + 0.1, Volume: 10000})
+	}
+	p.intraday = intra
+	exp := time.Date(2026, 7, 17, 0, 0, 0, 0, ny)
+	for i := range p.chain.Contracts {
+		p.chain.Contracts[i].Expiration = exp
+		p.chain.Contracts[i].QuoteTimestamp = ts.Add(-time.Minute)
+		p.chain.Contracts[i].VolumeDate = "2026-07-06"
+		p.chain.Contracts[i].OpenInterestDate = "2026-07-06"
+	}
+	out, err := runAutoPlanWithProvider(p, config.Default(), "QQQ", 50, 1, 21)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out, "session: UNKNOWN") || !strings.Contains(out, "decision: WAIT_FOR_MARKET_OPEN") || !strings.Contains(out, "clock") {
 		t.Fatalf("unknown session must emit a clock wait plan:\n%s", out)
 	}
-	if strings.Contains(out, "no clear night-before directional watch") {
-		t.Fatalf("unknown session must not use the generic ignore reason:\n%s", out)
+	if strings.Contains(out, "no clear night-before directional watch") || strings.Contains(out, "WATCH_CALL") || strings.Contains(out, "WATCH_PUT") || strings.Contains(out, "WATCH_BOTH") {
+		t.Fatalf("unknown session must never emit a directional watch plan:\n%s", out)
 	}
 }

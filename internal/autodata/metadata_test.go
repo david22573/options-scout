@@ -164,3 +164,22 @@ func TestMetadataDetailLookupBudgetExceeded(t *testing.T) {
 func metaTestStrike(i int) string {
 	return fmt.Sprintf("PFE260717P%08d", 25000+i*500)
 }
+
+func TestDecimalDeliverableAndMultiplierAreParsed(t *testing.T) {
+	var calls atomic.Int32
+	data, trading := metaTestServers(t,
+		`{"symbol":"PFE260717P00025000","status":"active","tradable":true,"multiplier":"100.0","deliverables":[{"type":"equity","symbol":"PFE","amount":"100.0","allocation_percentage":"100"}]}`,
+		"PFE260717P00025000", &calls)
+	p := NewAlpacaProviderWithOptions(config.DataConfig{OptionsFeed: "indicative"}, AlpacaOptions{DataBaseURL: data.URL, TradingBaseURL: trading.URL})
+	ch, err := p.ChainWithContext(context.Background(), "PFE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := ch.Contracts[0]
+	if c.DeliverableShares != 100 || c.Multiplier != 100 || c.DeliverableType != "standard" {
+		t.Fatalf("decimal amounts/multiplier not parsed: shares=%d multiplier=%d type=%q", c.DeliverableShares, c.Multiplier, c.DeliverableType)
+	}
+	if ch.Partial {
+		t.Fatalf("complete decimal metadata must not mark chain partial: %s", ch.PartialReason)
+	}
+}

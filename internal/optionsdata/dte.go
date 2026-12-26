@@ -66,8 +66,9 @@ func EarlyCloseTime(date time.Time, overrides ...map[string]time.Time) (time.Tim
 	if m == time.July && day == 3 && wd >= time.Monday && wd <= time.Thursday {
 		return time.Date(d.Year(), m, day, 13, 0, 0, 0, ny), true
 	}
-	// Christmas Eve (Dec 24 weekday)
-	if m == time.December && day == 24 && wd >= time.Monday && wd <= time.Friday {
+	// Christmas Eve early close applies only Mon-Thu; a Friday Dec 24 before a
+	// Saturday Dec 25 is the observed full Christmas holiday instead.
+	if m == time.December && day == 24 && wd >= time.Monday && wd <= time.Thursday {
 		return time.Date(d.Year(), m, day, 13, 0, 0, 0, ny), true
 	}
 	// Day after Thanksgiving (4th Thursday of November + 1 day = Friday between Nov 23 and Nov 29)
@@ -154,10 +155,15 @@ func isObservedFixedHoliday(m time.Month, day int, wd time.Weekday, hm time.Mont
 	if m == hm && day == hd {
 		return true
 	}
-	// Saturday holiday observed on preceding Friday.
+	// Saturday holiday observed on preceding Friday. New Year's Day is the NYSE
+	// Rule 7.2 exception: when Jan 1 falls on Saturday the market stays open on
+	// Friday Dec 31 of the prior year.
 	if wd == time.Friday {
 		prev := time.Date(2001, m, day, 0, 0, 0, 0, time.UTC).AddDate(0, 0, 1)
 		if prev.Month() == hm && prev.Day() == hd {
+			if hm == time.January && hd == 1 {
+				return false
+			}
 			return true
 		}
 	}

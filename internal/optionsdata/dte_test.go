@@ -107,3 +107,32 @@ func TestMarketHolidayCoverage2026(t *testing.T) {
 		}
 	}
 }
+
+func TestMarketHolidayAndEarlyClose2027Edges(t *testing.T) {
+	ny := ExchangeLocation()
+	check := func(day string, want bool) {
+		t.Helper()
+		d, err := time.ParseInLocation(time.DateOnly, day, ny)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := IsMarketHoliday(d); got != want {
+			t.Errorf("IsMarketHoliday(%s)=%v want %v", day, got, want)
+		}
+	}
+	// NYSE Rule 7.2: Saturday New Year's Day 2028 is NOT observed on Friday 2027-12-31.
+	check("2027-12-31", false)
+	check("2028-01-03", false)
+	// Saturday Christmas 2027 is observed on Friday 2027-12-24 (full holiday).
+	check("2027-12-24", true)
+	check("2027-12-25", false)
+	check("2027-03-26", true) // Good Friday 2027
+	holiday, _ := time.ParseInLocation(time.DateOnly, "2027-12-24", ny)
+	if tm, ok := EarlyCloseTime(holiday); ok {
+		t.Fatalf("observed Christmas Friday 2027-12-24 must be a full holiday, not early close at %v", tm)
+	}
+	eve, _ := time.ParseInLocation(time.DateOnly, "2026-12-24", ny) // Thursday
+	if tm, ok := EarlyCloseTime(eve); !ok || tm.Hour() != 13 {
+		t.Fatalf("Thursday 2026-12-24 should be a 13:00 early close, got %v ok=%v", tm, ok)
+	}
+}

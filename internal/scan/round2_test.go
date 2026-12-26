@@ -493,3 +493,87 @@ func TestRenderMarkdownPerSymbolCoverageDisclosesDetail(t *testing.T) {
 		t.Fatalf("truncated reasons must only be disclosed as a count:\n%s", md)
 	}
 }
+
+func TestPublicationCrossDayWorkerRolloverFailsClosed(t *testing.T) {
+	ny, _ := time.LoadLocation("America/New_York")
+	t0 := time.Date(2026, 7, 6, 10, 30, 0, 0, ny)
+	next := time.Date(2026, 7, 7, 10, 30, 0, 0, ny)
+	rp := replay.NewReplayProvider("../../examples/replay/pfe_small_account", t0)
+	acct, err := rp.AccountState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// scan-start, worker pre-chain, worker post-chain, publication (next exchange date).
+	p := &sequenceClockProvider{
+		advancingClockProvider: &advancingClockProvider{rp: rp, t0: t0},
+		seq:                    []time.Time{t0, t0, t0, next},
+	}
+	rep, err := Run(context.Background(), Options{
+		Symbols:      []string{"PFE"},
+		Provider:     p,
+		Cfg:          config.SmallAccountProfile(),
+		StrictQuotes: true,
+		Shortlist:    true,
+		AccountState: acct,
+		Earnings:     fakeEarningsProvider{cov: earnings.Coverage{Known: true}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Shortlist) != 0 {
+		t.Fatalf("cross-day worker rollover must drop shortlist: %+v", rep.Shortlist)
+	}
+	cov := rep.Coverage.PerSymbolStatus[0]
+	if cov.Complete || cov.Session != string(autodata.SessionUnknown) {
+		t.Fatalf("cross-day rollover coverage must be UNKNOWN/incomplete: %+v", cov)
+	}
+	if !hasStr(cov.ReasonCodes, "EXCHANGE_DATE_CHANGED") || !hasStr(cov.ReasonCodes, "MARKET_CLOCK_UNAVAILABLE") {
+		t.Fatalf("cross-day rollover must disclose EXCHANGE_DATE_CHANGED: %v", cov.ReasonCodes)
+	}
+	if !strings.Contains(rep.WaitReason, "clock") {
+		t.Fatalf("wait reason must be clock-specific, got %q", rep.WaitReason)
+	}
+}
+
+// noClockProvider never provides a market clock (initial and publication calls fail).
+type noClockProvider struct{ *advancingClockProvider }
+
+func (p *noClockProvider) MarketClock() (*autodata.ClockInfo, error) {
+	return nil, os.ErrDeadlineExceeded
+}
+
+func TestTotalClockLossClearsAsOfAndTradeDate(t *testing.T) {
+	ny, _ := time.LoadLocation("America/New_York")
+	t0 := time.Date(2026, 7, 6, 10, 30, 0, 0, ny)
+	rp := replay.NewReplayProvider("../../examples/replay/pfe_small_account", t0)
+	acct, err := rp.AccountState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &noClockProvider{advancingClockProvider: &advancingClockProvider{rp: rp, t0: t0}}
+	rep, err := Run(context.Background(), Options{
+		Symbols:      []string{"PFE"},
+		Provider:     p,
+		Cfg:          config.SmallAccountProfile(),
+		StrictQuotes: true,
+		Shortlist:    true,
+		AccountState: acct,
+		Earnings:     fakeEarningsProvider{cov: earnings.Coverage{Known: true}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.AsOf != "" {
+		t.Fatalf("total clock loss must not leak host time into report.AsOf, got %q", rep.AsOf)
+	}
+	if rep.Exposure.TradeDate != "" || rep.Exposure.StateValid {
+		t.Fatalf("total clock loss must clear TradeDate and invalidate exposure: %+v", rep.Exposure)
+	}
+	if len(rep.Shortlist) != 0 {
+		t.Fatalf("total clock loss must drop shortlist: %+v", rep.Shortlist)
+	}
+	cov := rep.Coverage.PerSymbolStatus[0]
+	if cov.Complete || cov.Session != string(autodata.SessionUnknown) {
+		t.Fatalf("total clock loss coverage must be UNKNOWN/incomplete: %+v", cov)
+	}
+}

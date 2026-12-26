@@ -47,7 +47,7 @@ func CollectSnapshot(ctx context.Context, provider autodata.Provider, symbols []
 
 	trimmedOut := strings.TrimSpace(outDir)
 	cleanOut := filepath.Clean(trimmedOut)
-	if trimmedOut == "" || cleanOut == "." || cleanOut == ".." || filepath.Base(cleanOut) == string(filepath.Separator) {
+	if trimmedOut == "" || cleanOut == "." || cleanOut == ".." || filepath.Base(cleanOut) == ".." || filepath.Base(cleanOut) == string(filepath.Separator) {
 		return CollectResult{OutDir: outDir, Symbols: norm}, fmt.Errorf("replay capture: invalid output directory %q", outDir)
 	}
 	outDir = cleanOut
@@ -222,7 +222,7 @@ func CollectSnapshot(ctx context.Context, provider autodata.Provider, symbols []
 		Name:       filepath.Base(outDir),
 		CreatedAt:  time.Now().UTC(),
 		AsOf:       cutoff,
-		Symbols:    norm,
+		Symbols:    captured,
 		DataSource: provider.Name(),
 		Synthetic:  synthetic,
 		Notes:      "Read-only snapshot capture; no historical exit quotes recorded until subsequent collection at fixed exit rule timestamp.",
@@ -247,7 +247,10 @@ func CollectSnapshot(ctx context.Context, provider autodata.Provider, symbols []
 // restored when the replacement rename fails. Symlinks are never followed.
 func publishGeneration(genDir, target string) error {
 	backup := ""
-	if _, err := os.Lstat(target); err == nil {
+	if info, err := os.Lstat(target); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("replay capture: refusing to replace non-directory target %s", target)
+		}
 		backup = fmt.Sprintf("%s.bak-%d-%d", target, os.Getpid(), backupSeq.Add(1))
 		if err := os.Rename(target, backup); err != nil {
 			return fmt.Errorf("replay capture: could not move previous archive aside: %w", err)

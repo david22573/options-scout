@@ -53,14 +53,33 @@ func (p *skewProvider) MarketClock() (*ClockInfo, error) {
 func newSkewProvider(t *testing.T) (*skewProvider, time.Time) {
 	t.Helper()
 	base := goodMockProvider()
-	// Normalize fixture timestamps to a fixed t0 so the advancing clock is deterministic.
-	t0 := time.Now().Truncate(time.Second)
+	// Normalize fixture timestamps to a fixed regular-session Tuesday so the advancing
+	// clock (and previous-completed-session benchmark logic) is deterministic.
+	ny := optionsdata.ExchangeLocation()
+	t0 := time.Date(2026, 7, 7, 10, 30, 0, 0, ny)
 	q := base.quotes["QQQ"]
 	q.Timestamp = t0
 	base.quotes["QQQ"] = q
 	spy := base.quotes["SPY"]
 	spy.Timestamp = t0
 	base.quotes["SPY"] = spy
+	expiration := time.Date(t0.Year(), t0.Month(), t0.Day()+2, 0, 0, 0, 0, ny)
+	for i := range base.chain.Contracts {
+		base.chain.Contracts[i].Expiration = expiration
+	}
+	for _, sym := range []string{"QQQ", "SPY"} {
+		base.daily[sym] = []marketdata.Candle{
+			{Time: t0.AddDate(0, 0, -2), Open: 495, High: 499, Low: 492, Close: 498, Volume: 1000000},
+			{Time: t0.AddDate(0, 0, -1), Open: 498, High: 501, Low: 497, Close: 499, Volume: 1100000},
+			{Time: t0, Open: 499, High: 501, Low: 498, Close: 500, Volume: 1200000},
+		}
+	}
+	base.intraday["QQQ"] = []marketdata.Candle{
+		{Time: t0.Add(-60 * time.Minute), Open: 499.0, High: 499.3, Low: 498.8, Close: 499.2, Volume: 10000},
+		{Time: t0.Add(-59 * time.Minute), Open: 499.2, High: 499.6, Low: 499.1, Close: 499.5, Volume: 11000},
+		{Time: t0.Add(-58 * time.Minute), Open: 499.5, High: 500.4, Low: 499.4, Close: 500.2, Volume: 12000},
+		{Time: t0.Add(-57 * time.Minute), Open: 500.2, High: 500.5, Low: 500.0, Close: 500.3, Volume: 11000},
+	}
 	return &skewProvider{base: base, t0: t0}, t0
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -241,4 +242,254 @@ func (p *indicativeLedgerProvider) Chain(symbol string) (*optionsdata.Chain, err
 	cp.ReturnedFeed = "indicative"
 	cp.FeedProvenance = "RETURNED"
 	return &cp, nil
+}
+
+// workerClockLossProvider fails the worker's own post-chain clock read so the
+// build aborts on clock loss, while the publication clock read still succeeds.
+type workerClockLossProvider struct {
+	*advancingClockProvider
+	postChainCalls atomic.Int32
+}
+
+func (p *workerClockLossProvider) MarketClock() (*autodata.ClockInfo, error) {
+	if p.chained.Load() && p.postChainCalls.Add(1) == 1 {
+		return nil, os.ErrDeadlineExceeded
+	}
+	return p.advancingClockProvider.MarketClock()
+}
+
+func TestWorkerClockLossAbortIsNotCompleteOrShortlisted(t *testing.T) {
+	ny, _ := time.LoadLocation("America/New_York")
+	t0 := time.Date(2026, 7, 6, 10, 30, 0, 0, ny)
+	rp := replay.NewReplayProvider("../../examples/replay/pfe_small_account", t0)
+	acct, err := rp.AccountState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &workerClockLossProvider{advancingClockProvider: &advancingClockProvider{rp: rp, t0: t0}}
+	rep, err := Run(context.Background(), Options{
+		Symbols:      []string{"PFE"},
+		Provider:     p,
+		Cfg:          config.SmallAccountProfile(),
+		StrictQuotes: true,
+		Shortlist:    true,
+		AccountState: acct,
+		Earnings:     fakeEarningsProvider{cov: earnings.Coverage{Known: true}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Shortlist) != 0 {
+		t.Fatalf("worker clock-loss abort must not shortlist: %+v", rep.Shortlist)
+	}
+	cov := rep.Coverage.PerSymbolStatus[0]
+	if cov.Complete || cov.Session != string(autodata.SessionUnknown) {
+		t.Fatalf("aborted worker must not be Complete/REGULAR: %+v", cov)
+	}
+	if !hasStr(cov.ReasonCodes, "MARKET_CLOCK_UNAVAILABLE") || !hasStr(cov.ReasonCodes, "COMPUTATION_SKIPPED_CLOCK_UNAVAILABLE") {
+		t.Fatalf("aborted worker coverage must disclose clock skip: %v", cov.ReasonCodes)
+	}
+	if rep.Coverage.Complete {
+		t.Fatal("scan coverage must not be complete when a worker aborted")
+	}
+	for _, c := range append(append([]ScanCandidate{}, rep.Rejected...), rep.ResearchOnly...) {
+		if c.Bucket != "REJECTED" {
+			t.Fatalf("aborted worker candidates must be rejected: %+v", c)
+		}
+	}
+}
+
+// finalClockOverrideProvider keeps worker clocks valid but replaces the
+// publication (post-chain) clock call with a scripted clock or error.
+type finalClockOverrideProvider struct {
+	*advancingClockProvider
+	after    int32
+	calls    atomic.Int32
+	final    *autodata.ClockInfo
+	finalErr error
+}
+
+func (p *finalClockOverrideProvider) MarketClock() (*autodata.ClockInfo, error) {
+	if p.chained.Load() && p.calls.Add(1) > p.after {
+		if p.finalErr != nil {
+			return nil, p.finalErr
+		}
+		return p.final, nil
+	}
+	return p.advancingClockProvider.MarketClock()
+}
+
+func TestPublicationClockZeroOrRollbackFailsClosed(t *testing.T) {
+	ny, _ := time.LoadLocation("America/New_York")
+	t0 := time.Date(2026, 7, 6, 10, 30, 0, 0, ny)
+	closeAt := time.Date(2026, 7, 6, 16, 0, 0, 0, ny)
+	cases := []struct {
+		name  string
+		final *autodata.ClockInfo
+	}{
+		{name: "zero timestamp", final: &autodata.ClockInfo{}},
+		{name: "rollback before trusted worker clock", final: &autodata.ClockInfo{Timestamp: t0.Add(60 * time.Second), IsOpen: true, NextClose: closeAt}},
+		{name: "contradictory open flag after close", final: &autodata.ClockInfo{Timestamp: time.Date(2026, 7, 6, 16, 1, 0, 0, ny), IsOpen: true, NextClose: closeAt}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rp := replay.NewReplayProvider("../../examples/replay/pfe_small_account", t0)
+			acct, err := rp.AccountState()
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := &finalClockOverrideProvider{advancingClockProvider: &advancingClockProvider{rp: rp, t0: t0}, after: 1, final: tc.final}
+			rep, err := Run(context.Background(), Options{
+				Symbols:      []string{"PFE"},
+				Provider:     p,
+				Cfg:          config.SmallAccountProfile(),
+				StrictQuotes: true,
+				Shortlist:    true,
+				AccountState: acct,
+				Earnings:     fakeEarningsProvider{cov: earnings.Coverage{Known: true}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rep.Shortlist) != 0 {
+				t.Fatalf("untrusted publication clock must drop shortlist: %+v", rep.Shortlist)
+			}
+			cov := rep.Coverage.PerSymbolStatus[0]
+			if cov.Session != string(autodata.SessionUnknown) || cov.Complete {
+				t.Fatalf("coverage must be UNKNOWN/incomplete: %+v", cov)
+			}
+			if !hasStr(cov.ReasonCodes, "MARKET_CLOCK_UNAVAILABLE") {
+				t.Fatalf("coverage must disclose MARKET_CLOCK_UNAVAILABLE: %v", cov.ReasonCodes)
+			}
+			if !strings.Contains(rep.WaitReason, "clock") {
+				t.Fatalf("wait reason must be clock-specific, got %q", rep.WaitReason)
+			}
+		})
+	}
+}
+
+// sequenceClockProvider returns scripted provider clocks per call so the
+// scan-start provider clock participates in rollback detection.
+type sequenceClockProvider struct {
+	*advancingClockProvider
+	mu  sync.Mutex
+	seq []time.Time
+	i   int
+}
+
+func (p *sequenceClockProvider) MarketClock() (*autodata.ClockInfo, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	ts := p.seq[len(p.seq)-1]
+	if p.i < len(p.seq) {
+		ts = p.seq[p.i]
+	}
+	p.i++
+	ny := optionsdata.ExchangeLocation()
+	tt := ts.In(ny)
+	closeAt := time.Date(tt.Year(), tt.Month(), tt.Day(), 16, 0, 0, 0, ny)
+	return &autodata.ClockInfo{Timestamp: ts, IsOpen: true, NextClose: closeAt, NextOpen: closeAt.Add(17 * time.Hour)}, nil
+}
+
+func TestPublicationRollbackAgainstScanStartFailsClosed(t *testing.T) {
+	ny, _ := time.LoadLocation("America/New_York")
+	t0 := time.Date(2026, 7, 6, 10, 30, 0, 0, ny)
+	rp := replay.NewReplayProvider("../../examples/replay/pfe_small_account", t0)
+	acct, err := rp.AccountState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// scan-start clock, worker pre-chain clock, worker post-chain clock, publication clock.
+	p := &sequenceClockProvider{
+		advancingClockProvider: &advancingClockProvider{rp: rp, t0: t0},
+		seq:                    []time.Time{t0, t0.Add(-60 * time.Second), t0.Add(-60 * time.Second), t0.Add(-50 * time.Second)},
+	}
+	rep, err := Run(context.Background(), Options{
+		Symbols:      []string{"PFE"},
+		Provider:     p,
+		Cfg:          config.SmallAccountProfile(),
+		StrictQuotes: true,
+		Shortlist:    true,
+		AccountState: acct,
+		Earnings:     fakeEarningsProvider{cov: earnings.Coverage{Known: true}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Shortlist) != 0 {
+		t.Fatalf("clock rolling back below the scan-start provider clock must fail closed: %+v", rep.Shortlist)
+	}
+	cov := rep.Coverage.PerSymbolStatus[0]
+	if cov.Session != string(autodata.SessionUnknown) || cov.Complete {
+		t.Fatalf("coverage must be UNKNOWN/incomplete: %+v", cov)
+	}
+	if !hasStr(cov.ReasonCodes, "MARKET_CLOCK_UNAVAILABLE") {
+		t.Fatalf("coverage must disclose MARKET_CLOCK_UNAVAILABLE: %v", cov.ReasonCodes)
+	}
+}
+
+func TestAccountStateReloadFailureFailsClosed(t *testing.T) {
+	ny, _ := time.LoadLocation("America/New_York")
+	t0 := time.Date(2026, 7, 6, 10, 30, 0, 0, ny)
+	rp := replay.NewReplayProvider("../../examples/replay/pfe_small_account", t0)
+	acct, err := rp.AccountState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := filepath.Join(t.TempDir(), "account_state.json")
+	if err := os.WriteFile(bad, []byte("{not json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := Run(context.Background(), Options{
+		Symbols:          []string{"PFE"},
+		Provider:         &advancingClockProvider{rp: rp, t0: t0},
+		Cfg:              config.SmallAccountProfile(),
+		StrictQuotes:     true,
+		Shortlist:        true,
+		AccountState:     acct,
+		AccountStatePath: bad,
+		Earnings:         fakeEarningsProvider{cov: earnings.Coverage{Known: true}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Shortlist) != 0 {
+		t.Fatalf("unreadable account state at publication must fail closed: %+v", rep.Shortlist)
+	}
+	if rep.Exposure.StateValid || rep.Exposure.ReasonCode != "ACCOUNT_STATE_RELOAD_FAILED" {
+		t.Fatalf("exposure must disclose reload failure: %+v", rep.Exposure)
+	}
+	for _, c := range rep.Rejected {
+		if !hasStr(c.ReasonCodes, "ACCOUNT_STATE_RELOAD_FAILED") {
+			t.Fatalf("candidate must carry ACCOUNT_STATE_RELOAD_FAILED: %+v", c.ReasonCodes)
+		}
+	}
+}
+
+func TestRenderMarkdownPerSymbolCoverageDisclosesDetail(t *testing.T) {
+	rep := ScanReport{
+		Decision: "WAIT",
+		Coverage: CoverageSummary{PerSymbolStatus: []SymbolCoverage{
+			{
+				Symbol: "PFE", Complete: false, Session: "UNKNOWN", DataFreshness: "STALE",
+				ChainCoverage: "PARTIAL", ChainPartialReason: "CONTRACT_METADATA_INCOMPLETE", Error: "boom",
+				ReasonCodes: []string{"A", "B", "C", "D", "E", "F", "G", "H", "I", "J"},
+			},
+			{Symbol: "SPY", Complete: true, Session: "REGULAR", DataFreshness: "FRESH", ChainCoverage: "COMPLETE"},
+		}},
+	}
+	md := RenderMarkdown(rep)
+	for _, want := range []string{
+		"chain_partial_reason: CONTRACT_METADATA_INCOMPLETE",
+		"error: boom",
+		"reasons=`A`, `B`, `C`, `D`, `E`, `F`, `G`, `H` (+2 more)",
+		"reasons=`none`",
+	} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("markdown missing %q:\n%s", want, md)
+		}
+	}
+	if strings.Contains(md, "`I`") || strings.Contains(md, "`J`") {
+		t.Fatalf("truncated reasons must only be disclosed as a count:\n%s", md)
+	}
 }

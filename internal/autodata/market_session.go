@@ -153,6 +153,10 @@ func classifySession(now time.Time, info *ClockInfo) MarketSession {
 		if weekend || holiday || minutes < 9*60+30 || minutes >= closeMinutes {
 			return SessionUnknown
 		}
+		// An open flag whose advertised next close is already in the past contradicts itself.
+		if !info.NextClose.IsZero() && !info.NextClose.After(now) {
+			return SessionUnknown
+		}
 		return SessionRegular
 	}
 	if weekend || holiday {

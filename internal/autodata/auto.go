@@ -65,6 +65,7 @@ type BuildResult struct {
 	Packet             packet.Packet
 	ReasonCodes        []string
 	Fatal              bool
+	EvaluationAborted  bool
 	WaitReason         string
 	Readiness          Readiness
 	Evaluations        []CandidateEvaluation
@@ -73,6 +74,7 @@ type BuildResult struct {
 	ChainCoverage      string
 	ChainPagesFetched  int
 	ChainFilter        *ChainFilter
+	TrustedClose       *time.Time
 }
 
 func BuildAutoPacket(provider Provider, cfg *config.Config, in BuildInput) (BuildResult, error) {
@@ -137,7 +139,7 @@ func BuildAutoPacket(provider Provider, cfg *config.Config, in BuildInput) (Buil
 	result.Readiness.Clock = resolveMarketClock(provider, quoteTS, in.AsOf)
 	if in.AsOf.IsZero() && !result.Readiness.Clock.Now.IsZero() {
 		now = result.Readiness.Clock.Now
-		result.Packet.Timestamp = now.Format(time.RFC3339)
+		result.Packet.Timestamp = now.Format(time.RFC3339Nano)
 	}
 	if quote == nil || quote.Last <= 0 {
 		result.Fatal = true
@@ -202,9 +204,10 @@ func BuildAutoPacket(provider Provider, cfg *config.Config, in BuildInput) (Buil
 			after.NextOpenTime, after.NextCloseTime = nil, nil
 			result.Readiness.Clock = after
 			result.Fatal = true
+			result.EvaluationAborted = true
 			result.WaitReason = "market clock unavailable or regressed during chain fetch"
-			result.Readiness.Reasons = append(result.Readiness.Reasons, "COMPUTATION_SKIPPED_CLOCK_UNAVAILABLE")
-			return finalizeBuildResult(addReason(result, "MARKET_CLOCK_UNAVAILABLE")), nil
+			result = addReason(addReason(result, "MARKET_CLOCK_UNAVAILABLE"), "COMPUTATION_SKIPPED_CLOCK_UNAVAILABLE")
+			return finalizeBuildResult(result), nil
 		}
 		ny := optionsdata.ExchangeLocation()
 		if before.UsedProviderClock && before.Now.In(ny).Format(time.DateOnly) != after.Now.In(ny).Format(time.DateOnly) {
@@ -214,8 +217,10 @@ func BuildAutoPacket(provider Provider, cfg *config.Config, in BuildInput) (Buil
 			after.IsMarketOpen = false
 			result.Readiness.Clock = after
 			result.Fatal = true
+			result.EvaluationAborted = true
 			result.WaitReason = "exchange date changed during chain fetch"
-			return finalizeBuildResult(addReason(result, "EXCHANGE_DATE_CHANGED")), nil
+			result = addReason(addReason(result, "EXCHANGE_DATE_CHANGED"), "COMPUTATION_SKIPPED_CLOCK_UNAVAILABLE")
+			return finalizeBuildResult(result), nil
 		}
 		if before.UsedProviderClock && before.NextCloseTime != nil && after.NextCloseTime != nil {
 			beforeDate := before.NextCloseTime.In(ny).Format(time.DateOnly)
@@ -234,6 +239,10 @@ func BuildAutoPacket(provider Provider, cfg *config.Config, in BuildInput) (Buil
 		result.Readiness.Clock = after
 		now = after.Now
 		result.Packet.Timestamp = now.Format(time.RFC3339Nano)
+	}
+	if closeOverride != nil {
+		c := *closeOverride
+		result.TrustedClose = &c
 	}
 	result.Readiness.HasFreshData = result.Readiness.Clock.DataFreshness == FreshnessFresh
 	switch result.Readiness.Clock.DataFreshness {
@@ -1242,7 +1251,9 @@ func finalizeBuildResult(result BuildResult) BuildResult {
 		OpeningRange:  result.Readiness.OpeningRangeAvailable, VWAP: result.Readiness.VWAPAvailable,
 		UnderlyingAt: clock.QuoteTimestamp, Blockers: result.Readiness.Reasons,
 	}
-	if clock.NextCloseTime != nil {
+	if result.TrustedClose != nil {
+		e.Close = *result.TrustedClose
+	} else if clock.NextCloseTime != nil {
 		e.Close = *clock.NextCloseTime
 	}
 	result.Packet.Evidence = e

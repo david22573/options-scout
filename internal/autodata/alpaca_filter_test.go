@@ -187,7 +187,7 @@ func TestMetadataCoversSnapshotExpirationsAndRequestsDeliverables(t *testing.T) 
 				t.Errorf("wrong metadata query %v", q)
 			}
 			if q.Get("page_token") == "" {
-				w.Write([]byte(`{"option_contracts":[{"symbol":"PFE261231C00025000","size":"100","multiplier":"100","open_interest":"134","open_interest_date":"2026-12-23","deliverables":[{"type":"equity","symbol":"PFE","amount":"100","allocation_percentage":"100"}]}],"next_page_token":"second"}`))
+				w.Write([]byte(`{"option_contracts":[{"symbol":"PFE261231C00025000","size":"100","multiplier":"100","status":"active","tradable":true,"open_interest":"134","open_interest_date":"2026-12-23","deliverables":[{"type":"equity","symbol":"PFE","amount":"100","allocation_percentage":"100"}]}],"next_page_token":"second"}`))
 			} else {
 				// Incomplete bulk row (no multiplier/deliverables/status): the provider must
 				// attempt the per-symbol detail lookup rather than treat presence as complete.

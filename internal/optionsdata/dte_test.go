@@ -80,3 +80,30 @@ func TestIsStandard100ShareContract(t *testing.T) {
 		}
 	}
 }
+
+func TestMarketHolidayCoverage2026(t *testing.T) {
+	ny := ExchangeLocation()
+	cases := map[string]bool{
+		"2026-01-01": true,  // New Year
+		"2026-01-19": true,  // MLK
+		"2026-02-16": true,  // Presidents
+		"2026-04-03": true,  // Good Friday
+		"2026-05-25": true,  // Memorial
+		"2026-06-19": true,  // Juneteenth
+		"2026-07-03": true,  // observed Independence Day
+		"2026-09-07": true,  // Labor
+		"2026-11-26": true,  // Thanksgiving
+		"2026-12-25": true,  // Christmas
+		"2026-01-20": false, // ordinary Tuesday
+		"2026-08-19": false,
+	}
+	for day, want := range cases {
+		parsed, err := time.ParseInLocation(time.DateOnly, day, ny)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := IsMarketHoliday(parsed); got != want {
+			t.Errorf("IsMarketHoliday(%s)=%v want %v", day, got, want)
+		}
+	}
+}

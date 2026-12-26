@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/davidmiguel22573/options-scout/internal/autodata"
@@ -44,12 +45,28 @@ func CollectSnapshot(ctx context.Context, provider autodata.Provider, symbols []
 	}
 	sort.Strings(norm)
 
+	trimmedOut := strings.TrimSpace(outDir)
+	cleanOut := filepath.Clean(trimmedOut)
+	if trimmedOut == "" || cleanOut == "." || cleanOut == ".." || filepath.Base(cleanOut) == string(filepath.Separator) {
+		return CollectResult{OutDir: outDir, Symbols: norm}, fmt.Errorf("replay capture: invalid output directory %q", outDir)
+	}
+	outDir = cleanOut
 	res := CollectResult{
 		OutDir:  outDir,
 		Symbols: norm,
 	}
 	if err := ctx.Err(); err != nil {
 		return res, err
+	}
+	if info, lerr := os.Lstat(outDir); lerr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return res, fmt.Errorf("replay capture: output directory %s is a symlink", outDir)
+		}
+		if !info.IsDir() {
+			return res, fmt.Errorf("replay capture: output path %s exists and is not a directory", outDir)
+		}
+	} else if !os.IsNotExist(lerr) {
+		return res, fmt.Errorf("replay capture: stat %s: %w", outDir, lerr)
 	}
 
 	parent := filepath.Dir(outDir)
@@ -111,13 +128,17 @@ func CollectSnapshot(ctx context.Context, provider autodata.Provider, symbols []
 			continue
 		}
 		noteObserved(q.Timestamp)
-		if err := writeJSON(filepath.Join(genDir, "underlying", sym+".json"), UnderlyingFixture{
+		for _, b := range daily {
+			noteObserved(b.Time)
+		}
+		for _, b := range intra {
+			noteObserved(b.Time)
+		}
+		underlying := UnderlyingFixture{
 			Symbol:   sym,
 			Quote:    q,
 			Daily:    daily,
 			Intraday: intra,
-		}); err != nil {
-			return res, err
 		}
 
 		ch, cerr := provider.Chain(sym)
@@ -127,6 +148,11 @@ func CollectSnapshot(ctx context.Context, provider autodata.Provider, symbols []
 		if cerr != nil || ch == nil {
 			res.Gaps = append(res.Gaps, fmt.Sprintf("%s option chain unavailable: %v", sym, cerr))
 			continue
+		}
+		// Only persist the underlying once the chain fetch succeeds so a failed
+		// symbol never leaves an orphan underlying file in the generation.
+		if err := writeJSON(filepath.Join(genDir, "underlying", sym+".json"), underlying); err != nil {
+			return res, err
 		}
 		if ch.Partial {
 			res.Gaps = append(res.Gaps, fmt.Sprintf("%s option chain partial: %s", sym, ch.PartialReason))
@@ -147,6 +173,9 @@ func CollectSnapshot(ctx context.Context, provider autodata.Provider, symbols []
 	if err := ctx.Err(); err != nil {
 		return res, err
 	}
+	if len(pending) == 0 {
+		return res, fmt.Errorf("replay capture: no symbol observations captured; refusing to publish empty archive")
+	}
 
 	// Replay uses one coherent clock for every symbol. Sample it after the last fetch so
 	// quotes captured during pagination are not future data on replay. A zero/absent clock
@@ -163,6 +192,9 @@ func CollectSnapshot(ctx context.Context, provider autodata.Provider, symbols []
 	}
 	if !maxObserved.IsZero() && maxObserved.After(cutoff) {
 		return res, fmt.Errorf("replay capture: observation timestamp %s is after capture cutoff %s", maxObserved.Format(time.RFC3339Nano), cutoff.Format(time.RFC3339Nano))
+	}
+	if session := autodata.ClassifySessionAt(cutoff, clock); session == autodata.SessionUnknown {
+		return res, fmt.Errorf("replay capture: inconsistent market clock at cutoff %s (is_open=%t)", cutoff.Format(time.RFC3339Nano), clock.IsOpen)
 	}
 	cf := ClockFixture{
 		Timestamp: cutoff,
@@ -210,12 +242,13 @@ func CollectSnapshot(ctx context.Context, provider autodata.Provider, symbols []
 	return res, nil
 }
 
-// publishGeneration atomically replaces target with genDir via same-parent renames.
-// If a previous target exists it is restored when the replacement rename fails.
+// publishGeneration replaces target with genDir via same-parent renames.
+// If a previous target exists it is moved aside to a unique backup name and
+// restored when the replacement rename fails. Symlinks are never followed.
 func publishGeneration(genDir, target string) error {
 	backup := ""
-	if _, err := os.Stat(target); err == nil {
-		backup = fmt.Sprintf("%s.bak-%d", target, time.Now().UnixNano())
+	if _, err := os.Lstat(target); err == nil {
+		backup = fmt.Sprintf("%s.bak-%d-%d", target, os.Getpid(), backupSeq.Add(1))
 		if err := os.Rename(target, backup); err != nil {
 			return fmt.Errorf("replay capture: could not move previous archive aside: %w", err)
 		}
@@ -233,6 +266,8 @@ func publishGeneration(genDir, target string) error {
 	}
 	return nil
 }
+
+var backupSeq atomic.Uint64
 
 type serialChain struct {
 	Symbol         string           `json:"symbol"`

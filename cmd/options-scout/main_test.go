@@ -293,3 +293,20 @@ func TestAutoRecommendNoJournalDoesNotCreateJournalFile(t *testing.T) {
 		t.Fatalf("expected no journal file, stat err = %v", err)
 	}
 }
+
+func TestAutoPlanUnknownSessionEmitsClockWait(t *testing.T) {
+	p := autodataTestProvider()
+	ny, _ := time.LoadLocation("America/New_York")
+	sat := time.Date(2026, 7, 4, 11, 0, 0, 0, ny)
+	p.clock = &autodata.ClockInfo{Timestamp: sat, IsOpen: true, NextClose: sat.Add(2 * time.Hour), NextOpen: sat.Add(20 * time.Hour)}
+	out, err := runAutoPlanWithProvider(p, config.Default(), "QQQ", 50, 1, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "session: UNKNOWN") || !strings.Contains(out, "decision: WAIT_FOR_MARKET_OPEN") || !strings.Contains(out, "clock") {
+		t.Fatalf("unknown session must emit a clock wait plan:\n%s", out)
+	}
+	if strings.Contains(out, "no clear night-before directional watch") {
+		t.Fatalf("unknown session must not use the generic ignore reason:\n%s", out)
+	}
+}

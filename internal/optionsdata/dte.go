@@ -95,11 +95,59 @@ func IsMarketHoliday(date time.Time) bool {
 		isObservedFixedHoliday(m, day, wd, time.December, 25) {
 		return true
 	}
+	// MLK Day (3rd Monday of January).
+	if m == time.January && wd == time.Monday && day == nthWeekdayOfMonth(d.Year(), time.January, time.Monday, 3) {
+		return true
+	}
+	// Presidents' Day (3rd Monday of February).
+	if m == time.February && wd == time.Monday && day == nthWeekdayOfMonth(d.Year(), time.February, time.Monday, 3) {
+		return true
+	}
+	// Good Friday (Friday before Easter Sunday).
+	if wd == time.Friday {
+		easter := easterSunday(d.Year())
+		gf := easter.AddDate(0, 0, -2)
+		if d.Year() == gf.Year() && d.Month() == gf.Month() && d.Day() == gf.Day() {
+			return true
+		}
+	}
+	// Memorial Day (last Monday of May).
+	if m == time.May && wd == time.Monday && day == lastWeekdayOfMonth(d.Year(), time.May, time.Monday) {
+		return true
+	}
+	// Labor Day (1st Monday of September).
+	if m == time.September && wd == time.Monday && day == nthWeekdayOfMonth(d.Year(), time.September, time.Monday, 1) {
+		return true
+	}
 	// Thanksgiving Day (4th Thursday of November).
 	if m == time.November && wd == time.Thursday {
 		return day == nthWeekdayOfMonth(d.Year(), time.November, time.Thursday, 4)
 	}
 	return false
+}
+
+func lastWeekdayOfMonth(year int, month time.Month, wd time.Weekday) int {
+	last := time.Date(year, month+1, 0, 0, 0, 0, 0, time.UTC)
+	return last.Day() - (int(last.Weekday())-int(wd)+7)%7
+}
+
+// easterSunday returns Gregorian Easter Sunday for the given year (anonymous algorithm).
+func easterSunday(year int) time.Time {
+	a := year % 19
+	b := year / 100
+	c := year % 100
+	d := b / 4
+	e := b % 4
+	f := (b + 8) / 25
+	g := (b - f + 1) / 3
+	h := (19*a + b - d - g + 15) % 30
+	i := c / 4
+	k := c % 4
+	l := (32 + 2*e + 2*i - h - k) % 7
+	m := (a + 11*h + 22*l) / 451
+	month := (h + l - 7*m + 114) / 31
+	day := ((h + l - 7*m + 114) % 31) + 1
+	return time.Date(year, time.Month(month), day, 0, 0, 0, 0, time.UTC)
 }
 
 func isObservedFixedHoliday(m time.Month, day int, wd time.Weekday, hm time.Month, hd int) bool {

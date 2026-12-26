@@ -28,6 +28,9 @@ const (
 	BasicMaxStockStreamSymbols   = 30
 	BasicMaxOptionSubscriptions  = 200
 	AlpacaOptionsMsgpackMIME     = "application/msgpack"
+
+	// maxDetailLookups bounds per-symbol metadata detail requests per chain load.
+	maxDetailLookups = 50
 )
 
 // AlpacaOptions configures endpoints, retries, pagination bounds, and clock injection for AlpacaProvider.
@@ -517,14 +520,14 @@ func (p *AlpacaProvider) snapshotChain(ctx context.Context, symbol string, obser
 			if len(meta.Deliverables) > 0 {
 				deliverableDetails = meta.Deliverables
 				deliverableKnown = true
-				if amt, err := strconv.Atoi(strings.TrimSpace(meta.Deliverables[0].Amount)); err == nil && amt > 0 {
-					deliverableShares = amt
+				if amt, err := strconv.ParseFloat(strings.TrimSpace(meta.Deliverables[0].Amount), 64); err == nil && amt > 0 && amt == float64(int(amt)) {
+					deliverableShares = int(amt)
 				}
 			}
 			explicitInvalidMultiplier := false
 			if multRaw := strings.TrimSpace(meta.Multiplier); multRaw != "" {
-				if multVal, err := strconv.Atoi(multRaw); err == nil && multVal > 0 {
-					multiplier = multVal
+				if multVal, err := strconv.ParseFloat(multRaw, 64); err == nil && multVal > 0 && multVal == float64(int(multVal)) {
+					multiplier = int(multVal)
 				} else {
 					// An explicit zero/negative/unparseable multiplier is not evidence of a standard contract.
 					multiplier = 0
@@ -552,12 +555,15 @@ func (p *AlpacaProvider) snapshotChain(ctx context.Context, symbol string, obser
 					t := true
 					adjusted = &t
 				}
-			} else if deliverableShares == 100 && (multiplier == 100 || multiplier == 0) {
-				deliverableType = "standard"
-			} else if deliverableShares > 0 || multiplier > 0 || deliverableKnown {
+			} else if multiplier > 0 && multiplier != 100 {
+				// An explicit non-100 multiplier without deliverables is evidence of an
+				// adjusted contract; a bare multiplier=100 is not evidence of a standard
+				// deliverable, so that stays "unknown".
 				deliverableType = "non_standard"
 				t := true
 				adjusted = &t
+			} else if multiplier == 100 {
+				deliverableType = "unknown"
 			}
 		}
 
@@ -695,7 +701,6 @@ func (p *AlpacaProvider) fetchContractMetadata(ctx context.Context, symbol strin
 	// Per-symbol lookup resolves inactive/expired contracts (status=expired returns empty on
 	// Alpaca; the documented path endpoint works for both active and inactive symbols) and
 	// supplies deliverables omitted from incomplete list responses.
-	const maxDetailLookups = 50
 	detailLookups := 0
 	for _, raw := range needed {
 		key := strings.ToUpper(strings.TrimSpace(raw))
@@ -736,9 +741,22 @@ func (p *AlpacaProvider) fetchContractMetadata(ctx context.Context, symbol strin
 			continue
 		}
 		if existing, ok := out[key]; ok {
-			out[key] = mergeContractMeta(existing, *meta)
+			merged := mergeContractMeta(existing, *meta)
+			out[key] = merged
+			if !metaComplete(merged) {
+				partial = true
+				if reason == "" {
+					reason = "CONTRACT_METADATA_INCOMPLETE"
+				}
+			}
 		} else {
 			out[key] = *meta
+			if !metaComplete(*meta) {
+				partial = true
+				if reason == "" {
+					reason = "CONTRACT_METADATA_INCOMPLETE"
+				}
+			}
 		}
 	}
 	return out, partial, reason
@@ -769,6 +787,9 @@ func metaComplete(m optionContractMeta) bool {
 		return false
 	}
 	if strings.TrimSpace(m.Multiplier) == "" {
+		return false
+	}
+	if strings.TrimSpace(m.Status) == "" || m.Tradable == nil {
 		return false
 	}
 	return true

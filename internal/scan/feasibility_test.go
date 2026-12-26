@@ -61,7 +61,7 @@ func TestStageOneSmallAccountDebitBoundary(t *testing.T) {
 						var rows []any
 						for _, id := range []string{long, short} {
 							rows = append(rows, map[string]any{
-								"symbol": id, "multiplier": "100", "size": "100", "tradable": true,
+								"symbol": id, "multiplier": "100", "size": "100", "tradable": true, "status": "active",
 								"open_interest": "1200", "open_interest_date": "2026-07-02",
 								"deliverables": []optionsdata.Deliverable{{Symbol: "PFE", Type: "equity", Amount: "100"}},
 							})

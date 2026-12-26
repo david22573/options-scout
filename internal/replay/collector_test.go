@@ -136,3 +136,134 @@ func (p *cancelingCaptureProvider) Chain(symbol string) (*optionsdata.Chain, err
 	}
 	return p.ReplayProvider.Chain(symbol)
 }
+
+// capProvider is a scriptable capture provider for collector validation tests.
+type capProvider struct {
+	clock    *autodata.ClockInfo
+	quoteTS  time.Time
+	chainTS  time.Time
+	daily    []marketdata.Candle
+	chainErr map[string]error
+	quoteErr map[string]error
+}
+
+func (p *capProvider) Name() string { return "stub" }
+func (p *capProvider) Quote(symbol string) (*marketdata.Quote, error) {
+	if err := p.quoteErr[symbol]; err != nil {
+		return nil, err
+	}
+	return &marketdata.Quote{Symbol: symbol, Last: 25, Timestamp: p.quoteTS}, nil
+}
+func (p *capProvider) DailyCandles(string, int) ([]marketdata.Candle, error) { return p.daily, nil }
+func (p *capProvider) IntradayCandles(string, string, int) ([]marketdata.Candle, error) {
+	return nil, nil
+}
+func (p *capProvider) Chain(symbol string) (*optionsdata.Chain, error) {
+	if err := p.chainErr[symbol]; err != nil {
+		return nil, err
+	}
+	exp := time.Date(2026, 7, 17, 0, 0, 0, 0, time.UTC)
+	return &optionsdata.Chain{Symbol: symbol, Contracts: []optionsdata.Contract{{
+		ContractID: "PFE260717P00025000", Expiration: exp, Strike: 25, OptionType: "put",
+		Bid: 0.2, Ask: 0.22, QuoteTimestamp: p.chainTS,
+	}}}, nil
+}
+func (p *capProvider) MarketClock() (*autodata.ClockInfo, error) { return p.clock, nil }
+
+func newCapProvider() *capProvider {
+	ny, _ := time.LoadLocation("America/New_York")
+	ts := time.Date(2026, 7, 6, 10, 30, 0, 0, ny)
+	closeAt := time.Date(2026, 7, 6, 16, 0, 0, 0, ny)
+	return &capProvider{
+		clock:   &autodata.ClockInfo{Timestamp: ts, IsOpen: true, NextClose: closeAt, NextOpen: closeAt.Add(17 * time.Hour)},
+		quoteTS: ts.Add(-time.Minute),
+		chainTS: ts.Add(-time.Minute),
+		daily:   []marketdata.Candle{{Time: ts.AddDate(0, 0, -1), Open: 24, High: 25, Low: 24, Close: 24.5, Volume: 1000}},
+	}
+}
+
+func TestCollectPublishesWithTrailingSlashOutDir(t *testing.T) {
+	p := newCapProvider()
+	base := filepath.Join(t.TempDir(), "cap")
+	res, err := CollectSnapshot(context.Background(), p, []string{"PFE"}, base+"/", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.OutDir != base || len(res.Captured) != 1 {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if _, err := os.Stat(filepath.Join(base, "manifest.json")); err != nil {
+		t.Fatalf("manifest missing at cleaned target: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(base, filepath.Base(base))); !os.IsNotExist(err) {
+		t.Fatalf("generation nested inside target: %v", err)
+	}
+}
+
+func TestCollectRefusesEmptyCapture(t *testing.T) {
+	p := newCapProvider()
+	p.quoteErr = map[string]error{"PFE": os.ErrDeadlineExceeded}
+	dir := filepath.Join(t.TempDir(), "cap")
+	res, err := CollectSnapshot(context.Background(), p, []string{"PFE"}, dir, time.Time{})
+	if err == nil || len(res.Captured) != 0 {
+		t.Fatalf("zero captures must fail: err=%v captured=%v", err, res.Captured)
+	}
+	if _, statErr := os.Stat(dir); !os.IsNotExist(statErr) {
+		t.Fatalf("failed empty capture must not publish: %v", statErr)
+	}
+}
+
+func TestCollectRejectsPostCutoffBar(t *testing.T) {
+	p := newCapProvider()
+	p.daily = append(p.daily, marketdata.Candle{Time: p.clock.Timestamp.Add(2 * time.Minute), Open: 24, High: 25, Low: 24, Close: 24.5, Volume: 1000})
+	dir := filepath.Join(t.TempDir(), "cap")
+	if _, err := CollectSnapshot(context.Background(), p, []string{"PFE"}, dir, time.Time{}); err == nil {
+		t.Fatal("bar after capture cutoff must fail the capture")
+	}
+	if _, statErr := os.Stat(dir); !os.IsNotExist(statErr) {
+		t.Fatalf("rejected capture must not publish: %v", statErr)
+	}
+}
+
+func TestCollectRejectsContradictoryClock(t *testing.T) {
+	p := newCapProvider()
+	sat := time.Date(2026, 7, 4, 11, 0, 0, 0, p.clock.Timestamp.Location())
+	p.clock = &autodata.ClockInfo{Timestamp: sat, IsOpen: true, NextClose: sat.Add(2 * time.Hour)}
+	p.quoteTS = sat.Add(-time.Minute)
+	p.chainTS = sat.Add(-time.Minute)
+	p.daily = nil
+	dir := filepath.Join(t.TempDir(), "cap")
+	if _, err := CollectSnapshot(context.Background(), p, []string{"PFE"}, dir, time.Time{}); err == nil {
+		t.Fatal("open flag on a weekend must fail the capture")
+	}
+}
+
+func TestCollectFailedChainLeavesNoUnderlyingOrphan(t *testing.T) {
+	p := newCapProvider()
+	p.chainErr = map[string]error{"SPY": os.ErrInvalid}
+	dir := filepath.Join(t.TempDir(), "cap")
+	res, err := CollectSnapshot(context.Background(), p, []string{"PFE", "SPY"}, dir, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Captured) != 1 || res.Captured[0] != "PFE" {
+		t.Fatalf("expected only PFE captured: %+v", res.Captured)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "underlying", "SPY.json")); !os.IsNotExist(err) {
+		t.Fatalf("failed symbol left an underlying orphan: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "underlying", "PFE.json")); err != nil {
+		t.Fatalf("captured symbol underlying missing: %v", err)
+	}
+}
+
+func TestCollectRejectsSymlinkOutDir(t *testing.T) {
+	target := t.TempDir()
+	link := filepath.Join(t.TempDir(), "cap-link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	if _, err := CollectSnapshot(context.Background(), newCapProvider(), []string{"PFE"}, link, time.Time{}); err == nil {
+		t.Fatal("symlink output directory must be rejected")
+	}
+}

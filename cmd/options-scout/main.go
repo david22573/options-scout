@@ -1176,6 +1176,9 @@ func runAutoPlanWithProvider(provider autodata.Provider, cfg *config.Config, sym
 	decision := "IGNORE"
 	reason := "no clear night-before directional watch"
 	switch {
+	case built.Readiness.Clock.Session == autodata.SessionUnknown:
+		decision = "WAIT_FOR_MARKET_OPEN"
+		reason = "market clock unavailable or inconsistent; session unknown"
 	case built.Readiness.Clock.Session == autodata.SessionClosed || built.Readiness.Clock.Session == autodata.SessionAfterHours:
 		reason = "night-before planning window"
 	case built.Readiness.Clock.Session == autodata.SessionPremarket:
@@ -1194,9 +1197,14 @@ func runAutoPlanWithProvider(provider autodata.Provider, cfg *config.Config, sym
 	if untrusted {
 		// Incomplete or untrusted inputs take terminal precedence: never emit a
 		// directional watch plan (especially WATCH_BOTH) from missing evidence.
-		if decision != "IGNORE" || built.Readiness.Clock.Session == autodata.SessionRegular || built.Readiness.Clock.Session == autodata.SessionPremarket {
+		sess := built.Readiness.Clock.Session
+		if decision != "IGNORE" || sess == autodata.SessionRegular || sess == autodata.SessionPremarket || sess == autodata.SessionUnknown {
 			decision = "WAIT_FOR_MARKET_OPEN"
-			reason = "data incomplete or untrusted: " + strings.Join(built.Readiness.Reasons, ",")
+			if sess == autodata.SessionUnknown {
+				reason = "market clock unavailable or inconsistent: " + strings.Join(built.Readiness.Reasons, ",")
+			} else {
+				reason = "data incomplete or untrusted: " + strings.Join(built.Readiness.Reasons, ",")
+			}
 		}
 	} else {
 		if built.Packet.Bias == packet.BiasBullish {

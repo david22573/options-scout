@@ -222,7 +222,9 @@ func BuildAutoPacket(provider Provider, cfg *config.Config, in BuildInput) (Buil
 		// Choose one trusted close for the session. A same-day worker observation is
 		// always at least as tight as a later one, so it is kept unless the provider
 		// reports an earlier same-day close.
-		sameDay := func(t time.Time) bool { return t.In(ny).Format(time.DateOnly) == after.Now.In(ny).Format(time.DateOnly) }
+		sameDay := func(t time.Time) bool {
+			return t.In(ny).Format(time.DateOnly) == after.Now.In(ny).Format(time.DateOnly)
+		}
 		switch {
 		case before.UsedProviderClock && before.NextCloseTime != nil && sameDay(*before.NextCloseTime):
 			closeOverride = before.NextCloseTime
